@@ -1,0 +1,22 @@
+# build output
+build/
+out/
+*.exe
+*.obj
+*.o
+*.map
+*.pdb
+*.ilk
+CMakeCache.txt
+CMakeFiles/
+# editors
+.vs/
+.vscode/
+*.user
+# never commit personal data (portable mode keeps it next to the exe)
+data/
+portable.txt
+library.json
+settings.json
+crash.log
+recorder.log
