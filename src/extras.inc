@@ -620,7 +620,7 @@ static void DrawRestoreSaves() {
 }
 
 // ---- before playing: does a backup have newer saves than this PC? (played on another PC, Drive synced the backup)
-static std::string g_conflictId; static bool g_openConflict = false;
+static std::string g_conflictId; static bool g_openConflict = false; static int g_conflictMode = 0;   // 0 before playing, 1 game is back
 static ZipInfo g_conflictZip; static fs::path g_conflictPath; static int64_t g_conflictLocal = 0;
 static bool ConflictBeforeLaunch(Game& g) {
     if (!S.conflictCheck || !g.hasSaves || g.saveDir.empty() || g.noAutoBackup) return false;
@@ -634,14 +634,42 @@ static bool ConflictBeforeLaunch(Game& g) {
     std::error_code ec;
     int64_t local = fs::is_directory(dir, ec) ? NewestFileIn(dir) : 0;
     if (zi.newest <= local + 120) return false;
-    g_conflictId = g.id; g_conflictZip = zi; g_conflictPath = list[0].path; g_conflictLocal = local; g_openConflict = true;
+    g_conflictId = g.id; g_conflictZip = zi; g_conflictPath = list[0].path; g_conflictLocal = local; g_openConflict = true; g_conflictMode = 0;
     ShowMainWindow();
     return true;
 }
+// A game came back (restored from Archived / Removed, reinstalled) or was added on a PC that has its backups (Drive):
+// if its newest backup has saves this PC doesn't, offer to put them back. Never restores without you saying so.
+static void OfferBackupRestore(Game& g) {
+    if (!S.offerRestore || g_openConflict || !g_conflictId.empty()) return;
+    if (g.saveDir.empty() && g.saveReg.empty()) return;
+    auto list = BackupsOf(g, false);
+    if (list.empty() || (g.conflictSkipZip && list[0].when == g.conflictSkipZip)) return;
+    ZipInfo zi = ReadZipInfo(list[0].path);
+    if (zi.files == 0 && !zi.hasReg) return;
+    int64_t local = 0; std::error_code ec;
+    if (!g.saveDir.empty()) { fs::path dir = fs::path(ExpandEnv(U2W(g.saveDir))); if (fs::is_directory(dir, ec)) local = NewestFileIn(dir); }
+    if (local && zi.newest <= local + 120) return;      // what's here is as new as the backup (or newer)
+    g_conflictId = g.id; g_conflictZip = zi; g_conflictPath = list[0].path; g_conflictLocal = local; g_openConflict = true; g_conflictMode = 1;
+    ShowMainWindow();
+}
+static void DrawBackBack(Game* g);
 static void DrawConflict() {
+    // a game just came back / got its save folder: offer its backup once no other window is open
+    if (!g_offerRestoreId.empty() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        std::string id; id.swap(g_offerRestoreId);
+        if (Game* g = FindGame(id)) OfferBackupRestore(*g);
+    }
+    if (g_openConflict && g_conflictMode == 1) { ImGui::OpenPopup("Saves in a backup"); g_openConflict = false; }
     if (g_openConflict) { ImGui::OpenPopup("Newer saves in a backup"); g_openConflict = false; }
     BeginModalCentered(Sc(580));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Sc(22), Sc(20)));
+    if (ImGui::BeginPopupModal("Saves in a backup", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PopStyleVar();
+        DrawBackBack(FindGame(g_conflictId));
+        ImGui::EndPopup();
+        return;
+    }
     if (!ImGui::BeginPopupModal("Newer saves in a backup", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) { ImGui::PopStyleVar(); return; }
     ImGui::PopStyleVar();
     Game* g = FindGame(g_conflictId);
@@ -802,6 +830,46 @@ static void AfterSessionScripts(Game& g) {
     if (!S.scriptsOn) return;
     RunScript(g, g.scriptAfter, "After-game", false);
     RunScript(g, S.scriptAfterAll, "After-game", false);
+}
+
+// "Saves in a backup": the game is back or new here, and a backup has saves this PC doesn't
+static void DrawBackBack(Game* g) {
+    if (!g) { ImGui::CloseCurrentPopup(); g_conflictId.clear(); return; }
+    ImGui::PushTextWrapPos(Sc(536));
+    ImGui::PushFont(F_Bold); ImGui::TextWrapped("You have a backup of %s's saves", g->name.c_str()); ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, Sc(4)));
+    ImGui::TextWrapped("The newest one has %d file%s, last saved %s.", g_conflictZip.files, g_conflictZip.files == 1 ? "" : "s",
+                       g_conflictZip.newest ? FmtDate(g_conflictZip.newest, "%d %b %Y, %H:%M").c_str() : "(registry only)");
+    if (g_conflictLocal) ImGui::TextWrapped("The saves on this PC are older - last changed %s.", FmtDate(g_conflictLocal, "%d %b %Y, %H:%M").c_str());
+    else ImGui::TextWrapped("There are no saves for it on this PC yet.");
+    ImGui::TextDisabled("Save folder: %s", g->saveDir.empty() ? "(registry)" : g->saveDir.c_str());
+    ImGui::PushFont(F_Small);
+    ImGui::TextDisabled("Putting it back first zips whatever is in the save folder now (\"Before Restore - ...\"), so nothing is lost.");
+    ImGui::PopFont();
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, Sc(8)));
+    bool running = g->running;
+    ImGui::BeginDisabled(running || g_restoreState == 1);
+    if (AccentButton("Put the backup back")) {
+        g_restoreGameId = g->id;
+        RestoreBackup(*g, g_conflictPath, true, true);
+        g_openRestoreSaves = true;              // shows how it went
+        g_conflictId.clear(); ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Pick another backup...")) { AskRestore(*g); g_conflictId.clear(); ImGui::CloseCurrentPopup(); }
+    ImGui::SameLine();
+    if (ImGui::Button("Keep what's here") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        auto list = BackupsOf(*g, false);
+        if (!list.empty()) { g->conflictSkipZip = list[0].when; SaveLibrary(); }    // not asked again for this backup
+        g_conflictId.clear(); ImGui::CloseCurrentPopup();
+    }
+    if (running) { ImGui::PushFont(F_Small); ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.2f, 1), "Close the game first - its saves can't be replaced while it runs."); ImGui::PopFont(); }
+    ImGui::Dummy(ImVec2(0, Sc(4)));
+    ImGui::PushFont(F_Small);
+    if (ImGui::Checkbox("Offer this when a game comes back or is added", &S.offerRestore)) SaveSettings();
+    ImGui::PopFont();
 }
 
 static void TickExtras() {

@@ -60,6 +60,7 @@ Your own colours are kept aside while you use another look and come back when yo
 - Every backup is **tested** after it's written; a backup that fails never replaces a good one.
 - **Restore** any backup from the game's page. The saves that are there now are zipped first ("Before Restore - …"), and files that aren't in the backup are left alone.
 - **Newer saves in a backup?** Before a game starts, ANTI OCD checks whether the newest backup has newer saves than this PC (played on another PC, backups synced through Google Drive) and offers to restore them first.
+- **Saves in a backup?** When a game comes back (from Archived or Removed games, a reinstall) or is added on a PC whose backups folder has its saves (e.g. a new PC with Google Drive), and its save folder is empty or older than the backup, ANTI OCD offers to put the backup back. It never restores without asking, and zips whatever is there first.
 - **Registry saves** — for games that save in the Windows registry (found through Ludusavi's list), the key is exported into the backup and imported again on restore.
 - If the game runs through a Steam emulator, its achievement file goes into the zip too.
 - **Save inspector**: shows what's inside many save files (titles, progress, values you can turn into achievements). Includes a decryptor for Capcom's DSSS/"Lime" saves (e.g. Resident Evil 4 remake), ported from [LimebrellaSharp](https://github.com/mi5hmash/LimebrellaSharp) — it decrypts your own saves with your own Steam account ID.

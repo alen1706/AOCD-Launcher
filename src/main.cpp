@@ -402,6 +402,7 @@ struct Settings {
     bool  updateCheck = true;        // look for a newer ANTI OCD on GitHub once a day
     std::string updateRepo = "";     // owner/repo on GitHub (empty = none set)
     std::string updateSkip;          // a version you said to skip
+    bool  offerRestore = true;       // a game came back / was added and a backup has its saves: offer to put them back
     bool  conflictCheck = true;      // before playing: is the newest backup newer than the saves on this PC?
     bool  autoRecordNew = false;  // new games get "Record automatically" (chosen in the first-start guide)
     bool  setupDone = false;      // the first-start guide was shown (older settings files count as done)
@@ -773,7 +774,7 @@ static void SaveSettings() {
         {"obsAutoLaunch", S.obsAutoLaunch}, {"obsPath", S.obsPath}, {"cloudMove", S.cloudMove}, {"dataAutoBackup", S.dataAutoBackup}, {"dataBackupDir", S.dataBackupDir}, {"weeklySummary", S.weeklySummary}, {"archiveSaveReminder", S.archiveSaveReminder}, {"igdbClientId", S.igdbClientId}, {"igdbSecretEnc", ProtectString(S.igdbSecret)}, {"sgdbKeyEnc", ProtectString(S.sgdbKey)}, {"showCovers", S.showCovers}, {"metaTestBase", S.metaTestBase}, {"lastWeeklySummary", S.lastWeeklySummary}, {"lastDataBackup", S.lastDataBackup}, {"renameRecordings", S.renameRecordings}, {"obsGameAudio", S.obsGameAudio}, {"obsMuteOthers", S.obsMuteOthers}, {"achSound", S.achSound}, {"popupOn", S.popupOn}, {"popupCorner", S.popupCorner}, {"popupSecs", S.popupSecs}, {"popupSteam", S.popupSteam},
         {"look", S.look}, {"lookStash", S.lookStash}, {"stAccent", Arr3(S.stAccent)}, {"stBg", Arr3(S.stBg)}, {"stPanel", Arr3(S.stPanel)}, {"stPanel2", Arr3(S.stPanel2)},
         {"stText", Arr3(S.stText)}, {"stDim", Arr3(S.stDim)}, {"stUiStyle", S.stUiStyle}, {"stFont", S.stFont}, {"stTheme", S.stTheme}, {"stRounding", S.stRounding},
-        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
+        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"offerRestore", S.offerRestore}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
         {"backupDir", S.backupDir}, {"sortMode", S.sortMode}, {"activityRange", S.activityRange},
         {"winX", S.winX}, {"winY", S.winY}, {"winW", S.winW}, {"winH", S.winH}, {"winMax", S.winMax},
         {"selected", g_selectedId}
@@ -881,7 +882,7 @@ static void LoadSettings() {
         S.keepAwake = std::clamp(j.value("keepAwake", 2), 0, 2);
         S.autoBackupOnExit = j.value("autoBackupOnExit", true); S.autoBackupMaxMB = std::clamp(j.value("autoBackupMaxMB", 2048), 10, 1000000);
         S.backupVerify = j.value("backupVerify", true); S.backupKeep = std::clamp(j.value("backupKeep", 0), 0, 999);
-        S.conflictCheck = j.value("conflictCheck", true);
+        S.conflictCheck = j.value("conflictCheck", true); S.offerRestore = j.value("offerRestore", true);
         S.displayOn = j.value("displayOn", true); S.scriptsOn = j.value("scriptsOn", true); S.perfTrack = j.value("perfTrack", true);
         S.scriptBeforeAll = j.value("scriptBeforeAll", std::string()); S.scriptAfterAll = j.value("scriptAfterAll", std::string());
         S.searchFilters = j.value("searchFilters", true);
@@ -2420,7 +2421,8 @@ static void SaveWatchSessionEnded(const Game& g, int64_t from, int64_t to);   //
 static void AfterSessionEnded(Game& g);   // extras.inc
 static bool ConflictBeforeLaunch(Game& g);   // extras.inc
 static void PauseHotkey(); static void ShotHotkey(); static void ResumePausedGame(bool quiet);   // extras.inc
-static void AskRestore(const Game& g);   // extras.inc
+static void AskRestore(const Game& g); static void OfferBackupRestore(Game& g);   // extras.inc
+static std::string g_offerRestoreId;     // after the editor closes: offer a waiting backup for this game
 static void DrawPerformanceTab(Game& g); static void PerfShutdown(); static int PerfAllowMain(const std::wstring& account); static void PerfStatusLine();   // perf.inc
 static void AddToSteam(const Game& g); static void LookupMenu(const Game& g);   // extras2.inc
 static void OnSessionStart(Game& g); static void OnSessionEnd(Game& g); static bool BeforeLaunch(Game& g);   // extras.inc
@@ -2499,6 +2501,7 @@ static void ApplyReinstall(bool accept, bool never) {
         SaveLibrary();
         g_viewArchived = false; g_selectedId = g->id;
         PushToast(g->name + (wasArchived ? " is back in your library - tracking it from its new location" : " - tracking it from its new location"), 1);
+        g_offerRestoreId = g->id;
     } else if (g && never) { g->noReinstallAsk = true; SaveLibrary(); }
     g_reinstall = ReinstallAsk();
 }
@@ -2910,6 +2913,7 @@ static void RestoreGame(bool fromBin, const std::string& id, const std::string& 
     SaveLibrary();
     g_nextPoll = 0;
     PushToast("Restored " + name + " - " + FmtDuration(secs) + " of playtime kept", 1);
+    g_offerRestoreId = g_selectedId;          // its saves may be in a backup
     std::error_code ec;
     if (!fs::exists(fs::path(ExpandEnv(U2W(exe))), ec))
         PushToast("Its .exe isn't at the old location - use Edit > Browse to point to it", 2);
@@ -7852,13 +7856,16 @@ static void DrawEditor() {
             if (d.hasRecordings && !d.recordingsDir.empty()) {
                 std::error_code ec; fs::create_directories(fs::path(ExpandEnv(U2W(d.recordingsDir))), ec);
             }
+            std::string offerFor;            // a save folder was set: maybe a backup of it is waiting
             if (g_editorIsNew) {
                 d.iconTried = false; d.icon = nullptr;
                 G.push_back(d);
                 g_selectedId = d.id;
                 PushToast("Added " + d.name, 1);
+                if (d.hasSaves) offerFor = d.id;
             } else if (Game* g = FindGame(d.id)) {
                 bool exeChanged = g->exe != d.exe;
+                if (d.hasSaves && (g->saveDir != d.saveDir || g->saveReg != d.saveReg)) offerFor = d.id;
                 g->name = d.name; g->exe = d.exe; g->saveDir = d.saveDir; g->args = d.args;
                 g->hasSaves = d.hasSaves; g->hasRecordings = d.hasRecordings; g->recordingsDir = d.recordingsDir;
                 g->remindRecord = d.remindRecord;
@@ -7887,6 +7894,7 @@ static void DrawEditor() {
             SaveLibrary();
             g_nextPoll = 0;
             ImGui::CloseCurrentPopup();
+            if (!offerFor.empty()) g_offerRestoreId = offerFor;     // asked once the editor has closed
         }
         ImGui::EndDisabled();
         ImGui::EndPopup();
@@ -9155,6 +9163,8 @@ static void DrawSettings() {
                 ImGui::EndDisabled();
                 changed |= ImGui::Checkbox("Test every backup after making it", &S.backupVerify);
                 HelpTip("Opens the new zip and checks every file in it. A backup that fails the test never replaces the one you had.");
+                changed |= ImGui::Checkbox("When a game comes back or is added, offer to put its backed-up saves back", &S.offerRestore);
+                HelpTip("Restored from Archived or Removed games, reinstalled, or added on a new PC whose backups folder (e.g. Google Drive) has its saves. Only asks if the backup has saves this PC doesn't.");
                 changed |= ImGui::Checkbox("Before playing, check whether the newest backup has newer saves than this PC", &S.conflictCheck);
                 ImGui::PushFont(F_Small); ImGui::Indent(); ImGui::PushTextWrapPos(Sc(580));
                 ImGui::TextDisabled("Useful when the backups folder is on Google Drive and you play on more than one PC: you're asked "

@@ -495,6 +495,7 @@ static void TickSaveSearch() {
             g->saveDir = PortablePath(r.found[0].path); g->hasSaves = true; g->autoSaveSearch = false;
             SaveLibrary();
             PushToast("Found " + g->name + "'s saves: " + W2U(r.found[0].path), 1);
+            g_offerRestoreId = g->id;             // a backup of them may be waiting (new PC, reinstall)
         }
     }
 }
