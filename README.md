@@ -249,8 +249,5 @@ third_party/      Dear ImGui, nlohmann/json, miniz
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the license texts.
 
-## License
-<!-- Pick a license and add a LICENSE file, e.g. MIT: https://choosealicense.com/licenses/mit/ -->
-*To be decided.*
 
 ANTI OCD is not affiliated with Valve, Epic Games, Rockstar Games, Capcom, OBS Project, Twitch/IGDB or SteamGridDB. Game names and artwork belong to their owners.
