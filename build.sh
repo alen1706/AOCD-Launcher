@@ -20,5 +20,5 @@ done
 $WINDRES res/app.rc -O coff -o build/obj/app_res.o
 $CXX $FLAGS -std=c++17 -Wall -Wno-unused-function $INC -c src/main.cpp -o build/obj/main.o
 $CXX -o "build/ANTI OCD.exe" build/obj/*.o -mwindows -municode -static -static-libgcc -static-libstdc++ -s -Wl,-Map=build/aocd.map \
-  -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lole32 -luuid -lshell32 -lcomdlg32 -lversion -lgdi32 -luser32 -limm32 -ladvapi32 -lwinhttp -lbcrypt -lcrypt32 -lwindowscodecs -lmfplat -lmfreadwrite -lmfuuid -lmmdevapi -lksuser -lwinmm -lgdiplus -loleaut32 -lpropsys -lshlwapi -lpsapi
+  -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lole32 -luuid -lshell32 -lcomdlg32 -lversion -lgdi32 -luser32 -limm32 -ladvapi32 -lwinhttp -lbcrypt -lcrypt32 -lwindowscodecs -lmfplat -lmfreadwrite -lmfuuid -lmmdevapi -lksuser -lwinmm -lgdiplus -loleaut32 -lpropsys -lshlwapi -lpsapi -lnetapi32
 ls -la "build/ANTI OCD.exe"

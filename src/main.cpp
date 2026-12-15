@@ -239,7 +239,7 @@ static bool ReadFileAll(const fs::path& path, std::string& out) {
 }
 
 // ------------------------------------------------------------------- model
-struct Session { int64_t start = 0; int64_t seconds = 0; float cpu = -1, gpu = -1, ramMB = -1; };   // cpu/gpu: average %, ram: peak MB (-1 = not measured)
+struct Session { int64_t start = 0; int64_t seconds = 0; float cpu = -1, gpu = -1, ramMB = -1; json perf; };   // perf: FPS, frame times, GPU... (perf.inc)   // cpu/gpu: average %, ram: peak MB (-1 = not measured)
 
 struct Game {
     std::string id, name, exe, saveDir, args, trackProc, notes, recordingsDir;
@@ -386,7 +386,12 @@ struct Settings {
     bool  displayOn = true;          // per-game screen mode / HDR switching
     bool  scriptsOn = true;          // before / after scripts
     std::string scriptBeforeAll, scriptAfterAll;   // for every game
-    bool  perfTrack = true;          // CPU / GPU / memory of the game per session
+    bool  perfTrack = true;          // Performance tab: measure while you play
+    bool  fpsTrack = true;           // ... including FPS / frame times (Windows' frame events)
+    bool  sessionSummary = true;     // a popup with the session's numbers when you stop playing
+    bool  fpsOverlay = false;        // small FPS readout in a corner while playing
+    int   fpsOverlayCorner = 1;      // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
+    bool  fpsOverlayDetail = true;   // + frame time, GPU %, GPU temperature
     bool  controller = true;         // a controller moves around ANTI OCD (D-pad, A, B)
     bool  controllerFront = false;   // Back + Start on a controller brings ANTI OCD to the front
     struct Emu { std::string name, exe, args, romDir, exts; };
@@ -542,7 +547,8 @@ static void SaveSettings();
 static json GameToJson(const Game& g) {
     json s = json::array();
     for (auto& x : g.sessions) {
-        if (x.cpu >= 0) s.push_back({x.start, x.seconds, std::round((double)x.cpu * 10) / 10, std::round((double)x.gpu * 10) / 10, std::round((double)x.ramMB)});
+        if (!x.perf.is_null()) s.push_back({x.start, x.seconds, std::round((double)x.cpu * 10) / 10, std::round((double)x.gpu * 10) / 10, std::round((double)x.ramMB), x.perf});
+        else if (x.cpu >= 0) s.push_back({x.start, x.seconds, std::round((double)x.cpu * 10) / 10, std::round((double)x.gpu * 10) / 10, std::round((double)x.ramMB)});
         else s.push_back({x.start, x.seconds});
     }
     json e = {
@@ -651,6 +657,7 @@ static Game GameFromJson(const json& e) {
         if (s.is_array() && s.size() >= 2) {
             Session x{s[0].get<int64_t>(), s[1].get<int64_t>()};
             if (s.size() >= 5 && s[2].is_number()) { x.cpu = s[2].get<float>(); x.gpu = s[3].get<float>(); x.ramMB = s[4].get<float>(); }
+            if (s.size() >= 6 && s[5].is_object()) x.perf = s[5];
             g.sessions.push_back(x);
         }
     // Older libraries: work out the first-played date from the earliest session
@@ -766,7 +773,7 @@ static void SaveSettings() {
         {"obsAutoLaunch", S.obsAutoLaunch}, {"obsPath", S.obsPath}, {"cloudMove", S.cloudMove}, {"dataAutoBackup", S.dataAutoBackup}, {"dataBackupDir", S.dataBackupDir}, {"weeklySummary", S.weeklySummary}, {"archiveSaveReminder", S.archiveSaveReminder}, {"igdbClientId", S.igdbClientId}, {"igdbSecretEnc", ProtectString(S.igdbSecret)}, {"sgdbKeyEnc", ProtectString(S.sgdbKey)}, {"showCovers", S.showCovers}, {"metaTestBase", S.metaTestBase}, {"lastWeeklySummary", S.lastWeeklySummary}, {"lastDataBackup", S.lastDataBackup}, {"renameRecordings", S.renameRecordings}, {"obsGameAudio", S.obsGameAudio}, {"obsMuteOthers", S.obsMuteOthers}, {"achSound", S.achSound}, {"popupOn", S.popupOn}, {"popupCorner", S.popupCorner}, {"popupSecs", S.popupSecs}, {"popupSteam", S.popupSteam},
         {"look", S.look}, {"lookStash", S.lookStash}, {"stAccent", Arr3(S.stAccent)}, {"stBg", Arr3(S.stBg)}, {"stPanel", Arr3(S.stPanel)}, {"stPanel2", Arr3(S.stPanel2)},
         {"stText", Arr3(S.stText)}, {"stDim", Arr3(S.stDim)}, {"stUiStyle", S.stUiStyle}, {"stFont", S.stFont}, {"stTheme", S.stTheme}, {"stRounding", S.stRounding},
-        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
+        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
         {"backupDir", S.backupDir}, {"sortMode", S.sortMode}, {"activityRange", S.activityRange},
         {"winX", S.winX}, {"winY", S.winY}, {"winW", S.winW}, {"winH", S.winH}, {"winMax", S.winMax},
         {"selected", g_selectedId}
@@ -796,7 +803,7 @@ static void LoadSettings() {
         S.sidebarRight = j.value("sidebarRight", false);
         if (j.contains("showStat") && j["showStat"].is_array()) for (int i = 0; i < 4 && i < (int)j["showStat"].size(); i++) S.showStat[i] = j["showStat"][i].get<bool>();
         S.hiddenTabs = j.value("hiddenTabs", 0) & 31;
-        S.defaultTab = std::clamp(j.value("defaultTab", 0), 0, 5);
+        S.defaultTab = std::clamp(j.value("defaultTab", 0), 0, 6);
         S.bgMode = std::clamp(j.value("bgMode", 0), 0, 2);
         S.bgImage = j.value("bgImage", std::string());
         S.bgDim = std::clamp(j.value("bgDim", 0.80f), 0.0f, 0.97f);
@@ -878,6 +885,9 @@ static void LoadSettings() {
         S.displayOn = j.value("displayOn", true); S.scriptsOn = j.value("scriptsOn", true); S.perfTrack = j.value("perfTrack", true);
         S.scriptBeforeAll = j.value("scriptBeforeAll", std::string()); S.scriptAfterAll = j.value("scriptAfterAll", std::string());
         S.searchFilters = j.value("searchFilters", true);
+        S.fpsTrack = j.value("fpsTrack", true);
+        S.sessionSummary = j.value("sessionSummary", true); S.fpsOverlay = j.value("fpsOverlay", false);
+        S.fpsOverlayCorner = std::clamp(j.value("fpsOverlayCorner", 1), 0, 3); S.fpsOverlayDetail = j.value("fpsOverlayDetail", true);
         S.controller = j.value("controller", true); S.controllerFront = j.value("controllerFront", false); S.emuShelves = j.value("emuShelves", true);
         if (j.contains("emus") && j["emus"].is_array()) for (auto& x : j["emus"]) if (x.is_object())
             S.emus.push_back({x.value("name", std::string()), x.value("exe", std::string()), x.value("args", std::string()), x.value("romDir", std::string()), x.value("exts", std::string())});
@@ -2411,9 +2421,9 @@ static void AfterSessionEnded(Game& g);   // extras.inc
 static bool ConflictBeforeLaunch(Game& g);   // extras.inc
 static void PauseHotkey(); static void ShotHotkey(); static void ResumePausedGame(bool quiet);   // extras.inc
 static void AskRestore(const Game& g);   // extras.inc
+static void DrawPerformanceTab(Game& g); static void PerfShutdown(); static int PerfAllowMain(const std::wstring& account); static void PerfStatusLine();   // perf.inc
 static void AddToSteam(const Game& g); static void LookupMenu(const Game& g);   // extras2.inc
 static void OnSessionStart(Game& g); static void OnSessionEnd(Game& g); static bool BeforeLaunch(Game& g);   // extras.inc
-static bool PerfNow(const Game& g, float& cpu, float& gpu, float& ram);   // extras.inc
 static void EndSession(Game& g) {
     if (!g.running) return;
     if (g.saveDir.empty()) SaveWatchSessionEnded(g, g.sessionStart, NowUnix());   // where did it save? (suggested on its page)
@@ -3810,15 +3820,16 @@ static void SectionLabel(const char* t) {
     ImGui::PopFont();
 }
 
-static bool PathField(const char* id, const char* hint, std::string* value, bool folder, const wchar_t* title) {
+// width 0: up to the right edge (then nothing may follow on the same line, or an auto-sized window keeps growing)
+static bool PathField(const char* id, const char* hint, std::string* value, bool folder, const wchar_t* title, float width = 0, const wchar_t* filter = nullptr) {
     bool changed = false;
     float bw = ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2;
-    ImGui::SetNextItemWidth(-bw - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::SetNextItemWidth(width > 0 ? std::max(Sc(80), width - bw - ImGui::GetStyle().ItemSpacing.x) : -bw - ImGui::GetStyle().ItemSpacing.x);
     changed |= ImGui::InputTextWithHint(id, hint, value);
     ImGui::SameLine();
     ImGui::PushID(id);
     if (ImGui::Button("Browse...")) {
-        std::string r = folder ? PickFolder(g_hwnd, *value, title) : PickExe(g_hwnd);
+        std::string r = folder ? PickFolder(g_hwnd, *value, title) : filter ? PickFileOpen(g_hwnd, filter, title) : PickExe(g_hwnd);
         if (!r.empty()) { *value = r; changed = true; }
     }
     ImGui::PopID();
@@ -5558,10 +5569,7 @@ static void DrawActivity(Game& g) {
         return;
     }
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_PadOuterX;
-    bool perf = false; for (auto& x : g.sessions) if (x.cpu >= 0) { perf = true; break; }
-    float lc = 0, lg = 0, lr = 0; bool live = g.running && PerfNow(g, lc, lg, lr);
-    perf |= live;
-    auto pct = [](float v) { if (v < 0) ImGui::TextDisabled("-"); else ImGui::Text("%.0f%%", v); };
+    const bool perf = false;          // performance has its own tab now
     if (ImGui::BeginTable("##sessions", perf ? 6 : 3, tf, ImVec2(0, std::max(Sc(140), ImGui::GetContentRegionAvail().y - Sc(6))))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Date", ImGuiTableColumnFlags_WidthStretch, 2.0f);
@@ -5578,11 +5586,6 @@ static void DrawActivity(Game& g) {
             ImGui::TableNextColumn(); ImGui::TextColored(GreenCol(), ICON_DOT " Now playing");
             ImGui::TableNextColumn(); ImGui::TextUnformatted(FmtDate(g.sessionStart, "%H:%M").c_str());
             ImGui::TableNextColumn(); ImGui::TextUnformatted(FmtClock(g.sessionSecs).c_str());
-            if (perf) {
-                ImGui::TableNextColumn(); if (live) pct(lc); else ImGui::TextDisabled("...");
-                ImGui::TableNextColumn(); if (live) pct(lg); else ImGui::TextDisabled("...");
-                ImGui::TableNextColumn(); if (live) ImGui::Text("%.1f GB", lr / 1024.0f); else ImGui::TextDisabled("...");
-            }
         }
         for (int i = (int)g.sessions.size() - 1; i >= 0; i--) {
             auto& s = g.sessions[i];
@@ -5590,11 +5593,6 @@ static void DrawActivity(Game& g) {
             ImGui::TableNextColumn(); ImGui::TextUnformatted(FmtDate(s.start, "%a, %d %b %Y").c_str());
             ImGui::TableNextColumn(); ImGui::TextUnformatted(FmtDate(s.start, "%H:%M").c_str());
             ImGui::TableNextColumn(); ImGui::TextUnformatted(FmtDuration(s.seconds).c_str());
-            if (perf) {
-                ImGui::TableNextColumn(); pct(s.cpu);
-                ImGui::TableNextColumn(); pct(s.gpu);
-                ImGui::TableNextColumn(); if (s.ramMB < 0) ImGui::TextDisabled("-"); else ImGui::Text("%.1f GB", s.ramMB / 1024.0f);
-            }
         }
         ImGui::EndTable();
     }
@@ -6048,6 +6046,7 @@ static bool ReadWholeShared(const fs::path& p, std::string& out, uint64_t maxByt
 #include "savefind.inc"
 #include "extras.inc"
 #include "extras2.inc"
+#include "perf.inc"
 
 static void SaveAchWorker() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -7563,6 +7562,10 @@ static void DrawMain() {
             DrawRecordingsTab(g);
             ImGui::EndTabItem();
         }
+        if (!(S.hiddenTabs & 32) && ImGui::BeginTabItem("  Performance  ", nullptr, tabFlag(6))) { TabMark();
+            DrawPerformanceTab(g);
+            ImGui::EndTabItem();
+        }
         if (!(S.hiddenTabs & 16) && ImGui::BeginTabItem("  Achievements  ", nullptr, tabFlag(5))) { TabMark();
             DrawAchievementsTab(g);
             ImGui::EndTabItem();
@@ -8305,7 +8308,11 @@ static void RestartSelf() {
 static void DrawSettings() {
     if (g_openSettings) { ImGui::OpenPopup("Settings"); g_openSettings = false; }
     BeginModalCentered(Sc(640));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(Sc(520), 0), ImVec2(FLT_MAX, ImGui::GetMainViewport()->Size.y * 0.9f));
+    float tabsW = Sc(44) + ImGui::GetStyle().ScrollbarSize;       // room for every tab name (and a scrollbar), so none get cut off
+    for (const char* t : {"Looks", "Achievements", "Appearance", "Layout", "Behavior", "Recording", "Game info", "Emulators", "Backups", "Removed games (00)", "Data"})
+        tabsW += ImGui::CalcTextSize(t).x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemInnerSpacing.x;
+    float maxW = std::max(tabsW, std::min(Sc(1150), ImGui::GetMainViewport()->Size.x * 0.95f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(Sc(520), tabsW), 0), ImVec2(maxW, ImGui::GetMainViewport()->Size.y * 0.9f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Sc(22), Sc(20)));
     g_settingsVisible = false;
     if (ImGui::BeginPopupModal("Settings", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -8365,8 +8372,7 @@ static void DrawSettings() {
                 if (ImGui::Checkbox("Play a sound", &S.achSound)) changed = true;
                 ImGui::BeginDisabled(!S.achSound);
                 ImGui::Indent();
-                ImGui::SetNextItemWidth(Sc(380));
-                if (PathField("##achsnd", "(the built-in chime)", &S.achSoundFile, false, L"Choose a .wav sound")) changed = true;
+                if (PathField("##achsnd", "(the built-in chime)", &S.achSoundFile, false, L"Choose a .wav sound", Sc(420), L"Sounds (*.wav)\0*.wav\0")) changed = true;
                 ImGui::SameLine();
                 if (ImGui::Button("Hear it")) { bool was = S.achSound; S.achSound = true; PlayChime(); S.achSound = was; }
                 if (!S.achSoundFile.empty()) { ImGui::SameLine(); if (ImGui::Button("Use the chime")) { S.achSoundFile.clear(); changed = true; } }
@@ -8591,13 +8597,13 @@ static void DrawSettings() {
                 changed |= ImGui::Checkbox("Average session", &S.showStat[3]);
                 ImGui::TextDisabled("Tabs (Notes always stays):");
                 {
-                    static const char* tn[] = {"Info", "Activity", "Recordings", "Details", "Achievements"};
-                    for (int i = 0; i < 5; i++) {
+                    static const char* tn[] = {"Info", "Activity", "Recordings", "Details", "Achievements", "Performance"};
+                    for (int i = 0; i < 6; i++) {
                         bool show = !(S.hiddenTabs & (1 << i));
                         if (i) ImGui::SameLine();
                         if (ImGui::Checkbox(tn[i], &show)) { S.hiddenTabs = show ? (S.hiddenTabs & ~(1 << i)) : (S.hiddenTabs | (1 << i)); changed = true; }
                     }
-                    static const char* dt[] = {"Notes", "Info", "Activity", "Recordings", "Details", "Achievements"};
+                    static const char* dt[] = {"Notes", "Info", "Activity", "Recordings", "Details", "Achievements", "Performance"};
                     ImGui::SetNextItemWidth(Sc(200));
                     changed |= ImGui::Combo("Open games on this tab", &S.defaultTab, dt, IM_ARRAYSIZE(dt));
                 }
@@ -8675,8 +8681,7 @@ static void DrawSettings() {
                 HotkeyTaken(S.shotHotkey, g_shotHkOk, S.shotHkMods, S.shotHkVk);
                 {
                     ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Screenshots go to"); ImGui::SameLine();
-                    ImGui::SetNextItemWidth(Sc(380));
-                    if (PathField("##shotdir", "(each game's recordings folder, or Pictures\\ANTI OCD)", &S.shotDir, true, L"Choose where screenshots go")) changed = true;
+                    if (PathField("##shotdir", "(each game's recordings folder, or Pictures\\ANTI OCD)", &S.shotDir, true, L"Choose where screenshots go", Sc(420))) changed = true;
                     if (!S.shotDir.empty()) { ImGui::SameLine(); if (ImGui::SmallButton("Default##shot")) { S.shotDir.clear(); changed = true; } }
                     static const char* fmts[] = {"PNG (best quality)", "JPG (smaller files)"};
                     ImGui::SetNextItemWidth(Sc(200)); if (ImGui::Combo("Screenshot format", &S.shotFormat, fmts, 2)) changed = true;
@@ -8696,7 +8701,21 @@ static void DrawSettings() {
                 ImGui::PushFont(F_Small); ImGui::TextDisabled("Pick the Console look (Settings > Looks) for a TV / couch layout: A plays, Y opens the page, X picks a random game, LB/RB jump."); ImGui::PopFont();
                 ImGui::Unindent(); ImGui::EndDisabled();
                 changed |= ImGui::Checkbox("Switch screen mode / HDR for games that ask for it (in their Edit window)", &S.displayOn);
-                changed |= ImGui::Checkbox("Measure CPU, GPU and memory use while you play (shown per session in Activity)", &S.perfTrack);
+                changed |= ImGui::Checkbox("Measure performance while you play (each game's Performance tab)", &S.perfTrack);
+                ImGui::BeginDisabled(!S.perfTrack); ImGui::Indent();
+                changed |= ImGui::Checkbox("Including FPS and frame times", &S.fpsTrack);
+                PerfStatusLine();
+                changed |= ImGui::Checkbox("Show an FPS counter in a corner while playing", &S.fpsOverlay);
+                if (S.fpsOverlay) {
+                    ImGui::Indent();
+                    static const char* corners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+                    ImGui::SetNextItemWidth(Sc(150)); changed |= ImGui::Combo("##fpscorner", &S.fpsOverlayCorner, corners, 4);
+                    ImGui::SameLine(); changed |= ImGui::Checkbox("with frame time and GPU", &S.fpsOverlayDetail);
+                    ImGui::PushFont(F_Small); ImGui::TextDisabled("Shows over windowed and borderless games (not exclusive fullscreen). Never shows up in recordings or screenshots."); ImGui::PopFont();
+                    ImGui::Unindent();
+                }
+                ImGui::Unindent(); ImGui::EndDisabled();
+                changed |= ImGui::Checkbox("When you stop playing, show a summary (time, FPS, GPU temperature)", &S.sessionSummary);
                 changed |= ImGui::Checkbox("Run before / after scripts", &S.scriptsOn);
                 ImGui::BeginDisabled(!S.scriptsOn);
                 ImGui::Indent();
@@ -9877,7 +9896,7 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return TRUE;
     }
     case WM_ENDSESSION:
-        if (wParam) { ResumePausedGame(true); for (auto& g : G) EndSession(g); SaveLibrary(); SaveSettings(); BuiltinRecShutdown(4000); StopObsWorker(5000); }
+        if (wParam) { ResumePausedGame(true); for (auto& g : G) EndSession(g); PerfShutdown(); SaveLibrary(); SaveSettings(); BuiltinRecShutdown(4000); StopObsWorker(5000); }
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -9943,6 +9962,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         if (lp.size() < MAX_PATH * 2) wcscpy(g_crashLog, lp.c_str());
         SetUnhandledExceptionFilter(CrashRecorder);
         if (cmdLine && wcsstr(cmdLine, L"--crash-test")) { volatile int* z = nullptr; *z = 1; }
+    }
+    // "--perf-allow DOMAIN\user": the elevated helper for "Allow FPS measuring" (perf.inc) - does that and exits
+    if (cmdLine && wcsstr(cmdLine, L"--perf-allow")) {
+        std::wstring c = wcsstr(cmdLine, L"--perf-allow") + 12;
+        size_t a = c.find(L'"'), b = a == std::wstring::npos ? std::wstring::npos : c.find(L'"', a + 1);
+        std::wstring acc = (a != std::wstring::npos && b != std::wstring::npos) ? c.substr(a + 1, b - a - 1) : std::wstring();
+        return acc.empty() ? 1 : PerfAllowMain(acc);
     }
     // "--play <game id>" comes from desktop shortcuts made by ANTI OCD
     std::wstring playId;
@@ -10130,6 +10156,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     // shutdown: close any open sessions so time isn't lost
     for (auto& g : G) { if (g.running) { PollProcesses(); break; } }
     ResumePausedGame(true);      // never leave a game frozen
+    PerfShutdown();              // ends the frame-timing session
     for (auto& g : G) if (g.running) EndSession(g);
     SaveLibrary();
     SaveSettings();

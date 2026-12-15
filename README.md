@@ -21,9 +21,14 @@ ANTI OCD is a single, portable `.exe` (no installer, no extra DLLs). Add your ga
 - Per-game stats: total time, sessions, average and longest session, first/last played, an activity chart.
 - Ratings, favourites, notes, categories and genres; archive finished games without losing their history.
 - **Your week** — a weekly summary of what you played (with an optional Monday notification), plus an **All time** page: last 12 months, day of the week, time of day, most played, by genre, longest session and streak.
-- **CPU, GPU and memory per session** (average CPU/GPU %, peak memory), shown in each game's Activity tab.
+- **Performance tab** on every game, measured in the background while you play (nothing is injected into the game):
+  - live: FPS, 1% low, frame time and a frame-time graph with stutters marked, GPU usage (the game's and all apps'), GPU temperature, clock, power and fan, the game's video memory, CPU and memory;
+  - per session: average FPS, 1% and 0.1% lows, average and worst frame time, stutters, GPU % and temperature (average / hottest), GPU clock and power, video memory, CPU, RAM, and an FPS-over-time chart.
+
+  FPS comes from Windows' own graphics events (ETW: DXGI for DirectX 10/11/12, D3D9, and the graphics kernel for Vulkan/OpenGL), the same source PresentMon and CapFrameX use. Reading them needs admin rights or the built-in Windows group "Performance Log Users"; "Allow FPS measuring" adds your account to it once (Windows asks for admin), then sign out and in. GPU temperature/clock/power come from the driver data Task Manager shows (NVIDIA's driver as a fallback for temperature). CPU temperature isn't available without installing a driver, so it isn't shown.
 - **Search filters** in the search box — `time<10h`, `ttb<12h`, `last>30d`, `rating>=7`, `genre:horror`, `shelf:backlog`, `unplayed`, `fav`, `installed`, `saves`, `!` for "not" — and saved searches.
 - **Scan this PC for games** — looks through game folders on every drive (Games, Steam libraries, Epic, GOG, Xbox …) and Program Files (for games on PCGamingWiki's list) and adds the ones you tick.
+- **Session summary** popup when you stop playing (time, average FPS, 1% low, hottest GPU temperature, time played today), and an optional **FPS counter** in a corner of the screen while playing (hidden from recordings and screenshots).
 - **Random game** picker (skip beaten games, only installed, only backlog, never played) and a **duplicate finder** that merges two copies of a game.
 - **Emulators / ROM library** — point it at an emulator (presets for DuckStation, PCSX2, RPCS3, shadPS4, PPSSPP, Dolphin, Cemu, Ryujinx, xemu, melonDS, mGBA, RetroArch, or anything else) and a ROM folder; every game becomes a library entry that starts straight into the game. `.cue`/`.m3u` files replace the discs they list. Several games on one emulator are told apart by the emulator's command line.
 - **Controller support** — move around with a gamepad; the Console look is made for it (A plays, Y opens the page, X random game, LB/RB jump). Optional: Back + Start brings ANTI OCD to the front.
@@ -225,6 +230,7 @@ src/
                   duplicates, All-time stats
   extras2.inc     Add to Steam, update check, bug report, SteamGridDB picker, controller, emulators / ROM library,
                   CSV export, lookups, cover collage
+  perf.inc        Performance tab: frame timing from ETW, GPU data (D3DKMT, NVAPI fallback), GPU/CPU counters
   lime_decrypt.h  Capcom DSSS/Lime save decryption (port of LimebrellaSharp)
   obs_ws.h        minimal OBS WebSocket v5 client
 res/              icon, manifest, version resource
@@ -241,6 +247,10 @@ third_party/      Dear ImGui, nlohmann/json, miniz
 - [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest) by mtkennerly (MIT), compiled from [PCGamingWiki](https://www.pcgamingwiki.com) — downloaded at run time to find save folders; not included in this repository.
 - [Achievement Watcher](https://github.com/xan105/achievement-watcher) by xan105 (LGPL-3.0) and [Achievements](https://github.com/PSerban93/Achievements) by PSerban93 (MIT) — where emulators keep their achievement records and how each format is written. ANTI OCD reads them with its own code; none of theirs is included.
 
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the license texts.
 
+## License
+<!-- Pick a license and add a LICENSE file, e.g. MIT: https://choosealicense.com/licenses/mit/ -->
+*To be decided.*
 
 ANTI OCD is not affiliated with Valve, Epic Games, Rockstar Games, Capcom, OBS Project, Twitch/IGDB or SteamGridDB. Game names and artwork belong to their owners.

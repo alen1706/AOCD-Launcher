@@ -10,7 +10,7 @@ set(IMGUI third_party/imgui)
 set(MINIZ third_party/miniz)
 add_executable(ANTI_OCD WIN32
     src/main.cpp src/obs_ws.h src/recorder.h src/wgc.h src/savefmt.h src/lime_decrypt.h src/steamach.h
-    src/looks.inc src/overlay.inc src/recbadge.inc src/emu_ach.inc src/setup.inc src/savefind.inc src/extras.inc src/extras2.inc
+    src/looks.inc src/overlay.inc src/recbadge.inc src/emu_ach.inc src/setup.inc src/savefind.inc src/extras.inc src/extras2.inc src/perf.inc
     ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
     ${IMGUI}/backends/imgui_impl_win32.cpp ${IMGUI}/backends/imgui_impl_dx11.cpp ${IMGUI}/misc/cpp/imgui_stdlib.cpp
     ${MINIZ}/miniz.c ${MINIZ}/miniz_tdef.c ${MINIZ}/miniz_tinfl.c ${MINIZ}/miniz_zip.c
@@ -21,7 +21,7 @@ target_compile_definitions(ANTI_OCD PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00
     IMGUI_DISABLE_OBSOLETE_FUNCTIONS NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(ANTI_OCD PRIVATE d3d11 d3dcompiler dxgi dwmapi ole32 uuid shell32 comdlg32 version
     gdi32 user32 imm32 advapi32 winhttp bcrypt crypt32 windowscodecs
-    mfplat mfreadwrite mfuuid mmdevapi ksuser winmm gdiplus oleaut32 propsys shlwapi psapi)
+    mfplat mfreadwrite mfuuid mmdevapi ksuser winmm gdiplus oleaut32 propsys shlwapi psapi netapi32)
 
 if(MSVC)
     # main.cpp is UTF-8; wWinMain entry; static runtime so the exe runs anywhere

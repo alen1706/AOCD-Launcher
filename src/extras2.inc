@@ -2,7 +2,7 @@
 // Add to Steam, update check, bug report zip, SteamGridDB art picker.
 // (included from main.cpp, after extras.inc)
 
-#define AOCD_VERSION "1.0.0"
+#define AOCD_VERSION "1.1.0"
 #include <xinput.h>
 
 // ================================================================ Add to Steam (as a non-Steam game)

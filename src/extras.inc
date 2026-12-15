@@ -414,7 +414,25 @@ static void BackupSavesEx(const Game& g, int mode) {
 static void BackupSaves(const Game& g) { BackupSavesEx(g, 0); }
 // A game's session ended normally (it was closed)
 static void AfterSessionScripts(Game& g);
+static void SessionSummary(const Game& g) {
+    if (!S.sessionSummary || g.sessions.empty() || g.sessions.back().start != g.sessionStart) return;
+    const Session& s = g.sessions.back();
+    std::string line = FmtDuration(s.seconds);
+    const json& p = s.perf;
+    if (p.is_object()) {
+        if (p.contains("fps")) line += Fmt("  -  %.0f FPS avg", p["fps"].get<double>());
+        if (p.contains("low1")) line += Fmt(", 1%% low %.0f", p["low1"].get<double>());
+        if (p.contains("gpuTempMax")) line += Fmt("  -  GPU hottest %.0f °C", p["gpuTempMax"].get<double>());
+    }
+    // played today, all games
+    int64_t today = 0, mid = LocalMidnight(NowUnix());
+    for (auto& x : G) for (auto& ss : x.sessions) if (ss.start >= mid) today += ss.seconds;
+    std::string sub = line + (today > s.seconds ? "  -  " + FmtDuration(today) + " today" : std::string());
+    OvlNotice("SESSION OVER", g.name, sub, 1);
+    PushToast(g.name + ": " + line, 1);
+}
 static void AfterSessionEnded(Game& g) {
+    SessionSummary(g);
     AfterSessionScripts(g);
     if (S.autoBackupOnExit && g.hasSaves && (!g.saveDir.empty() || !g.saveReg.empty()) && !g.noAutoBackup) BackupSavesEx(g, 1);
 }
@@ -772,109 +790,8 @@ static void TickScripts() {
 }
 
 #include <psapi.h>
-// ---- performance while you play: CPU, GPU and memory of the game, per session
-struct PerfAcc { double cpuSum = 0, gpuSum = 0; int n = 0, gpuN = 0; double ramPeak = 0; ULONGLONG lastWall = 0; uint64_t lastCpu = 0; };
-static std::map<std::string, PerfAcc> g_perf;                 // by game id (main thread)
-static std::mutex g_perfMx;
-struct PerfJob { std::string id; std::vector<DWORD> pids; };
-static std::vector<PerfJob> g_perfJobs;                        // for the GPU reader thread
-static std::map<std::string, double> g_gpuNow;                 // game id -> last GPU % (from the thread)
-static void GpuThread() {
-    // "\GPU Engine(pid_1234_..._engtype_3D)\Utilization Percentage" per process (Windows 10 1709+)
-    HMODULE pdh = LoadLibraryW(L"pdh.dll");
-    if (!pdh) return;
-    typedef LONG (WINAPI* OpenQ)(LPCWSTR, DWORD_PTR, HANDLE*);
-    typedef LONG (WINAPI* AddC)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE*);
-    typedef LONG (WINAPI* Collect)(HANDLE);
-    typedef LONG (WINAPI* GetArr)(HANDLE, DWORD, DWORD*, DWORD*, void*);
-    auto openQ = (OpenQ)(void*)GetProcAddress(pdh, "PdhOpenQueryW");
-    auto addC = (AddC)(void*)GetProcAddress(pdh, "PdhAddEnglishCounterW");
-    auto collect = (Collect)(void*)GetProcAddress(pdh, "PdhCollectQueryData");
-    auto getArr = (GetArr)(void*)GetProcAddress(pdh, "PdhGetFormattedCounterArrayW");
-    if (!openQ || !addC || !collect || !getArr) return;
-    HANDLE q = nullptr, c = nullptr;
-    if (openQ(nullptr, 0, &q) != 0 || addC(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &c) != 0) return;
-    collect(q);
-    struct Item { LPWSTR name; struct { DWORD status; DWORD pad; double val; } v; };   // PDH_FMT_COUNTERVALUE_ITEM_W (double)
-    for (;;) {
-        Sleep(5000);
-        std::vector<PerfJob> jobs; { std::lock_guard<std::mutex> lk(g_perfMx); jobs = g_perfJobs; }
-        if (jobs.empty()) continue;
-        if (collect(q) != 0) continue;
-        DWORD bytes = 0, count = 0;
-        if ((ULONG)getArr(c, 0x00000200 /*PDH_FMT_DOUBLE*/, &bytes, &count, nullptr) != 0x800007D2 /*PDH_MORE_DATA*/ || !bytes) continue;
-        std::vector<BYTE> buf(bytes);
-        if (getArr(c, 0x00000200, &bytes, &count, buf.data()) != 0) continue;
-        auto* items = (Item*)buf.data();
-        std::map<std::string, double> out;
-        for (auto& j : jobs) {
-            double sum = 0;
-            for (DWORD i = 0; i < count; i++) {
-                std::wstring n = items[i].name ? items[i].name : L"";
-                if (n.find(L"engtype_3D") == std::wstring::npos) continue;
-                for (DWORD pid : j.pids) if (n.find(L"pid_" + std::to_wstring(pid) + L"_") != std::wstring::npos) { sum += items[i].v.val; break; }
-            }
-            out[j.id] = std::min(100.0, sum);
-        }
-        std::lock_guard<std::mutex> lk(g_perfMx);
-        for (auto& [k, v] : out) g_gpuNow[k] = v;
-    }
-}
-static void TickPerf() {
-    if (!S.perfTrack) return;
-    static ULONGLONG next = 0; static bool started = false;
-    ULONGLONG now = GetTickCount64();
-    if (now < next) return;
-    next = now + 5000;
-    if (!started) { started = true; std::thread(GpuThread).detach(); }
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    std::vector<PerfJob> jobs;
-    for (auto& g : G) {
-        if (!g.running || g.missingSince || g.id == g_pausedGameId) continue;
-        auto pids = GamePids(g);
-        if (pids.empty()) continue;
-        jobs.push_back({g.id, pids});
-        PerfAcc& a = g_perf[g.id];
-        uint64_t cpu = 0; double ram = 0;
-        for (DWORD pid : pids) {
-            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (!h) continue;
-            FILETIME c1, e1, k1, u1;
-            if (GetProcessTimes(h, &c1, &e1, &k1, &u1)) cpu += ((uint64_t)k1.dwHighDateTime << 32 | k1.dwLowDateTime) + ((uint64_t)u1.dwHighDateTime << 32 | u1.dwLowDateTime);
-            PROCESS_MEMORY_COUNTERS pm{}; pm.cb = sizeof(pm);
-            if (GetProcessMemoryInfo(h, &pm, sizeof(pm))) ram += pm.WorkingSetSize / 1048576.0;
-            CloseHandle(h);
-        }
-        if (a.lastWall && cpu >= a.lastCpu) {
-            double pct = (cpu - a.lastCpu) / 10000.0 / (double)(now - a.lastWall) / std::max<DWORD>(1, si.dwNumberOfProcessors) * 100.0;
-            a.cpuSum += std::min(100.0, pct); a.n++;
-        }
-        a.lastWall = now; a.lastCpu = cpu; a.ramPeak = std::max(a.ramPeak, ram);
-        std::lock_guard<std::mutex> lk(g_perfMx);
-        auto it = g_gpuNow.find(g.id);
-        if (it != g_gpuNow.end()) { a.gpuSum += it->second; a.gpuN++; g_gpuNow.erase(it); }
-    }
-    std::lock_guard<std::mutex> lk(g_perfMx);
-    g_perfJobs = jobs;
-}
-// A session ends: put the averages on it
-static void PerfSessionEnded(Game& g) {
-    auto it = g_perf.find(g.id);
-    if (it == g_perf.end()) return;
-    PerfAcc a = it->second; g_perf.erase(it);
-    if (g.sessions.empty() || a.n == 0 || g.sessions.back().start != g.sessionStart) return;
-    Session& s = g.sessions.back();
-    s.cpu = (float)(a.cpuSum / a.n); s.ramMB = (float)a.ramPeak; s.gpu = a.gpuN ? (float)(a.gpuSum / a.gpuN) : -1.0f;
-}
-// Live numbers for the game page while it runs
-static bool PerfNow(const Game& g, float& cpu, float& gpu, float& ram) {
-    auto it = g_perf.find(g.id);
-    if (it == g_perf.end() || it->second.n == 0) return false;
-    cpu = (float)(it->second.cpuSum / it->second.n); ram = (float)it->second.ramPeak;
-    gpu = it->second.gpuN ? (float)(it->second.gpuSum / it->second.gpuN) : -1.0f;
-    return true;
-}
-
+static void PerfSessionEnded(Game& g); static void TickPerf();   // perf.inc
+static int64_t LocalMidnight(int64_t t);
 // ---- session start / end hooks
 static void OnSessionStart(Game& g) { ApplyDisplay(g); }
 static void OnSessionEnd(Game& g) {
