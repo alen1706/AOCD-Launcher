@@ -375,8 +375,13 @@ private:
 };
 
 // ---------------------------------------------------------------------------------------------
+// A popup to draw into the video: premultiplied BGRA, how far it's in (0..1), which corner
+struct OvlShot { std::vector<uint32_t> px; int w = 0, h = 0; float k = 0; int corner = 0, margin = 0; uint64_t serial = 0; };
+
 class Recorder {
 public:
+    // Fills `o` when a popup is showing right now (px only re-copied when its serial changed); false = nothing to draw
+    std::function<bool(OvlShot&)> overlay;
     std::function<void(const std::string&)> log;
     std::function<void()> onStarted;                               // first frame written
     std::function<void(const std::string&)> onFailed;              // couldn't start (file deleted)
@@ -751,11 +756,65 @@ private:
         L("Encoder: " + enc);
         return true;
     }
+    // ---- the achievement popup, drawn into the frame ----
+    // Only with window capture: a screen capture has the popup in it already. The bit of the game picture under it is
+    // read back, blended on the CPU (a few hundred pixels square) and written back - then restored after the frame is
+    // taken, so a game that hasn't sent a new picture doesn't get the popup blended twice.
+    OvlShot ovs_; ComPtr<ID3D11Texture2D> ovst_; int ovstW_ = 0, ovstH_ = 0;
+    std::vector<uint32_t> ovOrig_, ovMix_;
+    bool BlendPopup(D3D11_BOX& box) {
+        if (!overlay || stats.source != 1 || deskFmt_ != DXGI_FORMAT_B8G8R8A8_UNORM || !desk_) return false;
+        if (!overlay(ovs_) || ovs_.w <= 0 || ovs_.h <= 0 || ovs_.px.size() < (size_t)ovs_.w * ovs_.h || ovs_.k <= 0) return false;
+        int W = (int)deskW_, H = (int)deskH_, m = ovs_.margin;
+        if (ovs_.w + m * 2 > W || ovs_.h + m * 2 > H) return false;            // a tiny window: leave it
+        bool right = ovs_.corner == 0 || ovs_.corner == 2, bottom = ovs_.corner < 2;
+        int x = right ? W - m - ovs_.w : m;
+        int yRest = bottom ? H - m - ovs_.h : m, yOff = bottom ? H : -ovs_.h;
+        int y = (int)(yOff + (yRest - yOff) * ovs_.k);
+        int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(W, x + ovs_.w), y1 = std::min(H, y + ovs_.h);
+        if (x1 <= x0 || y1 <= y0) return false;
+        int bw = x1 - x0, bh = y1 - y0;
+        if (!ovst_ || ovstW_ < bw || ovstH_ < bh) {
+            ovst_.Reset();
+            D3D11_TEXTURE2D_DESC td{}; td.Width = ovs_.w; td.Height = ovs_.h; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev_->CreateTexture2D(&td, nullptr, &ovst_))) return false;
+            ovstW_ = ovs_.w; ovstH_ = ovs_.h;
+        }
+        box = {(UINT)x0, (UINT)y0, 0, (UINT)x1, (UINT)y1, 1};
+        ctx_->CopySubresourceRegion(ovst_.Get(), 0, 0, 0, 0, desk_.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (FAILED(ctx_->Map(ovst_.Get(), 0, D3D11_MAP_READ, 0, &mp))) return false;
+        ovOrig_.resize((size_t)bw * bh);
+        for (int r = 0; r < bh; r++) memcpy(&ovOrig_[(size_t)r * bw], (const BYTE*)mp.pData + (size_t)r * mp.RowPitch, (size_t)bw * 4);
+        ctx_->Unmap(ovst_.Get(), 0);
+        ovMix_ = ovOrig_;
+        uint32_t ga = (uint32_t)(255 * std::min(1.0f, ovs_.k * 1.4f));
+        for (int r = 0; r < bh; r++) {
+            const uint32_t* sp = &ovs_.px[(size_t)(y0 - y + r) * ovs_.w + (x0 - x)];
+            uint32_t* dp = &ovMix_[(size_t)r * bw];
+            for (int c = 0; c < bw; c++) {
+                uint32_t sv = sp[c], a = ((sv >> 24) * ga + 127) / 255;
+                if (!a) continue;
+                uint32_t dv = dp[c], ia = 255 - a, out = 0xFF000000u;
+                for (int sh = 0; sh < 24; sh += 8) {
+                    uint32_t sc = (((sv >> sh) & 255) * ga + 127) / 255, dc = (dv >> sh) & 255;
+                    out |= std::min<uint32_t>(255, sc + (dc * ia + 127) / 255) << sh;
+                }
+                dp[c] = out;
+            }
+        }
+        ctx_->UpdateSubresource(desk_.Get(), 0, &box, ovMix_.data(), bw * 4, 0);
+        return true;
+    }
     HRESULT WriteFrame(int64_t idx) {
         if (!vp_ || !vin_ || vout_.size() != pool_.size() || pool_.empty()) return E_FAIL;
         size_t i = poolIdx_++ % pool_.size();
+        D3D11_BOX pbox{};
+        bool popup = BlendPopup(pbox);
         D3D11_VIDEO_PROCESSOR_STREAM s{}; s.Enable = TRUE; s.pInputSurface = vin_.Get();
         HRESULT hr = vctx_->VideoProcessorBlt(vp_.Get(), vout_[i].Get(), 0, 1, &s);
+        if (popup) ctx_->UpdateSubresource(desk_.Get(), 0, &pbox, ovOrig_.data(), (pbox.right - pbox.left) * 4, 0);
         if (FAILED(hr)) return hr;
         ComPtr<IMFMediaBuffer> buf;
         if (hw_) {

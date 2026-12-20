@@ -332,12 +332,18 @@ struct Settings {
     bool  showIcons       = true;
     bool  closeToTray     = true;
     bool  startWithWindows = false;
+    bool  startShow = false;         // starting with Windows: open the window too, not just the tray icon
     bool  minimizeOnLaunch = false;
     bool  recordReminder = true;  // remind to start recording before a game launches
     bool  achSound = true;        // play the chime when an achievement unlocks
     bool  popupOn = true;         // in-game popup in a corner of the screen
     int   popupCorner = 0;        // 0 bottom right, 1 bottom left, 2 top right, 3 top left
     int   popupSecs = 5;
+    int   popupStyle = 0;         // 0 the card, 1 the card with a character, 2 Sticker, 3 Manga panel, 4 Dreamy pastel, 5 Maid cafe
+    std::string mascotImage;      // the character's picture; empty = mascot.png in the data folder
+    std::string mascotText = "Good job!";
+    std::string mascotSound;      // her voice; empty = mascot.wav/.mp3 in the data folder, else the usual sound
+    bool  mascotFlip = true;      // in a left corner, mirror the picture so she faces the screen
     bool  popupSteam = false;     // also for real Steam games (Steam already shows its own)
     // --- looks (v43): 0 Original, 1 Steam, 2 Epic, 3 Bookshelf, 4 Console, 5 Ledger
     int   look = 0;
@@ -358,6 +364,7 @@ struct Settings {
     int   recFps = 60;
     int   recMbps = 20;
     bool  recGameAudio = true;    // built-in: the game's own sound only
+    bool  recPopups = true;       // built-in: draw the achievement popup into the video
     bool  recMic = true;
     std::string recMicId;         // empty = default microphone
     int   recGameVol = 100, recMicVol = 100;   // percent
@@ -382,6 +389,7 @@ struct Settings {
     bool  autoBackupOnExit = true;   // back up a game's saves when it closes
     int   autoBackupMaxMB = 2048;    // skip the automatic backup for save folders bigger than this
     bool  backupVerify = true;       // test every zip after writing it
+    int   achRestore = 0;            // restoring a backup's achievements: 0 add them to these, 1 replace these, 2 leave these alone
     int   backupKeep = 0;            // with dated backups: keep the newest N per game (0 = keep all)
     bool  displayOn = true;          // per-game screen mode / HDR switching
     bool  scriptsOn = true;          // before / after scripts
@@ -436,7 +444,7 @@ struct Settings {
     bool  sidebarRight = false;
     bool  showStat[4] = {true, true, true, true};   // total, last played, sessions, average
     int   hiddenTabs = 0;         // bits: 1 Info, 2 Activity, 4 Recordings, 8 Details
-    int   defaultTab = 0;         // 0 Notes, 1 Info, 2 Activity, 3 Recordings, 4 Details
+    int   defaultTab = 1;         // 0 Notes, 1 Info, 2 Activity, 3 Recordings, 4 Details, 5 Achievements, 6 Performance
     int   bgMode = 0;             // 0 plain, 1 your picture, 2 the selected game's banner
     std::string bgImage;
     float bgDim = 0.80f;
@@ -764,17 +772,17 @@ static void SaveSettings() {
         {"theme", S.theme}, {"uiStyle", S.uiStyle}, {"fontChoice", S.fontChoice}, {"gridView", S.gridView}, {"gridByGenre", S.gridByGenre}, {"gridCardW", S.gridCardW},
         {"autoAccent", S.autoAccent}, {"sidebarW", S.sidebarW}, {"sidebarRight", S.sidebarRight},
         {"showStat", json::array({S.showStat[0], S.showStat[1], S.showStat[2], S.showStat[3]})}, {"hiddenTabs", S.hiddenTabs},
-        {"defaultTab", S.defaultTab}, {"bgMode", S.bgMode}, {"bgImage", S.bgImage}, {"bgDim", S.bgDim}, {"shelves", S.shelves},
+        {"defaultTab", S.defaultTab}, {"notesLast", true}, {"bgMode", S.bgMode}, {"bgImage", S.bgImage}, {"bgDim", S.bgDim}, {"shelves", S.shelves},
         {"legacyTheme", S.legacyTheme}, {"legacyRounding", S.legacyRounding}, {"legacyCols", std::vector<float>(g_legacyCols, g_legacyCols + 18)}, {"accent", Arr3(UserAccent())}, {"bg", Arr3(S.bg)}, {"panel", Arr3(S.panel)},
         {"panel2", Arr3(S.panel2)}, {"text", Arr3(S.text)}, {"dim", Arr3(S.dim)},
         {"uiScale", S.uiScale}, {"rounding", S.rounding}, {"compactList", S.compactList},
-        {"showIcons", S.showIcons}, {"closeToTray", S.closeToTray}, {"startWithWindows", S.startWithWindows},
+        {"showIcons", S.showIcons}, {"closeToTray", S.closeToTray}, {"startWithWindows", S.startWithWindows}, {"startShow", S.startShow},
         {"minimizeOnLaunch", S.minimizeOnLaunch}, {"backupTimestamp", S.backupTimestamp}, {"mergeGapSec", S.mergeGapSec}, {"recordReminder", S.recordReminder},
         {"obsEnabled", S.obsEnabled}, {"obsHost", S.obsHost}, {"obsPort", S.obsPort}, {"obsPasswordEnc", ProtectString(S.obsPassword)},
-        {"obsAutoLaunch", S.obsAutoLaunch}, {"obsPath", S.obsPath}, {"cloudMove", S.cloudMove}, {"dataAutoBackup", S.dataAutoBackup}, {"dataBackupDir", S.dataBackupDir}, {"weeklySummary", S.weeklySummary}, {"archiveSaveReminder", S.archiveSaveReminder}, {"igdbClientId", S.igdbClientId}, {"igdbSecretEnc", ProtectString(S.igdbSecret)}, {"sgdbKeyEnc", ProtectString(S.sgdbKey)}, {"showCovers", S.showCovers}, {"metaTestBase", S.metaTestBase}, {"lastWeeklySummary", S.lastWeeklySummary}, {"lastDataBackup", S.lastDataBackup}, {"renameRecordings", S.renameRecordings}, {"obsGameAudio", S.obsGameAudio}, {"obsMuteOthers", S.obsMuteOthers}, {"achSound", S.achSound}, {"popupOn", S.popupOn}, {"popupCorner", S.popupCorner}, {"popupSecs", S.popupSecs}, {"popupSteam", S.popupSteam},
+        {"obsAutoLaunch", S.obsAutoLaunch}, {"obsPath", S.obsPath}, {"cloudMove", S.cloudMove}, {"dataAutoBackup", S.dataAutoBackup}, {"dataBackupDir", S.dataBackupDir}, {"weeklySummary", S.weeklySummary}, {"archiveSaveReminder", S.archiveSaveReminder}, {"igdbClientId", S.igdbClientId}, {"igdbSecretEnc", ProtectString(S.igdbSecret)}, {"sgdbKeyEnc", ProtectString(S.sgdbKey)}, {"showCovers", S.showCovers}, {"metaTestBase", S.metaTestBase}, {"lastWeeklySummary", S.lastWeeklySummary}, {"lastDataBackup", S.lastDataBackup}, {"renameRecordings", S.renameRecordings}, {"obsGameAudio", S.obsGameAudio}, {"obsMuteOthers", S.obsMuteOthers}, {"achSound", S.achSound}, {"popupOn", S.popupOn}, {"popupCorner", S.popupCorner}, {"popupSecs", S.popupSecs}, {"popupStyle", S.popupStyle}, {"mascotImage", S.mascotImage}, {"mascotText", S.mascotText}, {"mascotSound", S.mascotSound}, {"mascotFlip", S.mascotFlip}, {"popupSteam", S.popupSteam},
         {"look", S.look}, {"lookStash", S.lookStash}, {"stAccent", Arr3(S.stAccent)}, {"stBg", Arr3(S.stBg)}, {"stPanel", Arr3(S.stPanel)}, {"stPanel2", Arr3(S.stPanel2)},
         {"stText", Arr3(S.stText)}, {"stDim", Arr3(S.stDim)}, {"stUiStyle", S.stUiStyle}, {"stFont", S.stFont}, {"stTheme", S.stTheme}, {"stRounding", S.stRounding},
-        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"offerRestore", S.offerRestore}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
+        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recPopups", S.recPopups}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"achRestore", S.achRestore}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"offerRestore", S.offerRestore}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
         {"backupDir", S.backupDir}, {"sortMode", S.sortMode}, {"activityRange", S.activityRange},
         {"winX", S.winX}, {"winY", S.winY}, {"winW", S.winW}, {"winH", S.winH}, {"winMax", S.winMax},
         {"selected", g_selectedId}
@@ -803,8 +811,9 @@ static void LoadSettings() {
         S.sidebarW = std::clamp(j.value("sidebarW", 0.0f), 0.0f, 600.0f);
         S.sidebarRight = j.value("sidebarRight", false);
         if (j.contains("showStat") && j["showStat"].is_array()) for (int i = 0; i < 4 && i < (int)j["showStat"].size(); i++) S.showStat[i] = j["showStat"][i].get<bool>();
-        S.hiddenTabs = j.value("hiddenTabs", 0) & 31;
-        S.defaultTab = std::clamp(j.value("defaultTab", 0), 0, 6);
+        S.hiddenTabs = j.value("hiddenTabs", 0) & 63;
+        S.defaultTab = std::clamp(j.value("defaultTab", 1), 0, 6);
+        if (!j.value("notesLast", false) && S.defaultTab == 0) S.defaultTab = 1;    // Notes moved to the end: games open on Info (the first tab) now
         S.bgMode = std::clamp(j.value("bgMode", 0), 0, 2);
         S.bgImage = j.value("bgImage", std::string());
         S.bgDim = std::clamp(j.value("bgDim", 0.80f), 0.0f, 0.97f);
@@ -828,7 +837,7 @@ static void LoadSettings() {
         S.compactList = j.value("compactList", false);
         S.showIcons = j.value("showIcons", true);
         S.closeToTray = j.value("closeToTray", true);
-        S.startWithWindows = j.value("startWithWindows", false);
+        S.startWithWindows = j.value("startWithWindows", false); S.startShow = j.value("startShow", false);
         S.minimizeOnLaunch = j.value("minimizeOnLaunch", false);
         S.mergeGapSec = std::clamp(j.value("mergeGapSec", 120), 0, 3600);
         S.recordReminder = j.value("recordReminder", true);
@@ -857,7 +866,9 @@ static void LoadSettings() {
         S.obsMuteOthers = j.value("obsMuteOthers", true);
         S.achSound = j.value("achSound", true);
         S.popupOn = j.value("popupOn", true); S.popupCorner = std::clamp(j.value("popupCorner", 0), 0, 3);
-        S.popupSecs = std::clamp(j.value("popupSecs", 5), 2, 15); S.popupSteam = j.value("popupSteam", false);
+        S.popupSecs = std::clamp(j.value("popupSecs", 5), 2, 15);
+        S.popupStyle = std::clamp(j.value("popupStyle", 0), 0, 5); S.mascotImage = j.value("mascotImage", std::string());
+        S.mascotText = j.value("mascotText", std::string("Good job!")); S.mascotSound = j.value("mascotSound", std::string()); S.mascotFlip = j.value("mascotFlip", true); S.popupSteam = j.value("popupSteam", false);
         S.look = std::clamp(j.value("look", 0), 0, 5); S.lookStash = j.value("lookStash", false);
         Get3(j, "stAccent", S.stAccent); Get3(j, "stBg", S.stBg); Get3(j, "stPanel", S.stPanel); Get3(j, "stPanel2", S.stPanel2); Get3(j, "stText", S.stText); Get3(j, "stDim", S.stDim);
         S.stUiStyle = j.value("stUiStyle", 0); S.stFont = std::clamp(j.value("stFont", 0), 0, 3); S.stTheme = j.value("stTheme", 0); S.stRounding = j.value("stRounding", 2.0f);
@@ -866,7 +877,7 @@ static void LoadSettings() {
         S.recHeight = j.value("recHeight", 1080);
         S.recFps = j.value("recFps", 60) >= 45 ? 60 : 30;
         S.recMbps = std::clamp(j.value("recMbps", 20), 2, 100);
-        S.recGameAudio = j.value("recGameAudio", true);
+        S.recGameAudio = j.value("recGameAudio", true); S.recPopups = j.value("recPopups", true);
         S.recMic = j.value("recMic", true);
         S.recMicId = j.value("recMicId", std::string());
         S.recGameVol = std::clamp(j.value("recGameVol", 100), 0, 300);
@@ -881,7 +892,7 @@ static void LoadSettings() {
         S.shotDir = j.value("shotDir", std::string()); S.achSoundFile = j.value("achSoundFile", std::string());
         S.keepAwake = std::clamp(j.value("keepAwake", 2), 0, 2);
         S.autoBackupOnExit = j.value("autoBackupOnExit", true); S.autoBackupMaxMB = std::clamp(j.value("autoBackupMaxMB", 2048), 10, 1000000);
-        S.backupVerify = j.value("backupVerify", true); S.backupKeep = std::clamp(j.value("backupKeep", 0), 0, 999);
+        S.backupVerify = j.value("backupVerify", true); S.achRestore = std::clamp(j.value("achRestore", 0), 0, 2); S.backupKeep = std::clamp(j.value("backupKeep", 0), 0, 999);
         S.conflictCheck = j.value("conflictCheck", true); S.offerRestore = j.value("offerRestore", true);
         S.displayOn = j.value("displayOn", true); S.scriptsOn = j.value("scriptsOn", true); S.perfTrack = j.value("perfTrack", true);
         S.scriptBeforeAll = j.value("scriptBeforeAll", std::string()); S.scriptAfterAll = j.value("scriptAfterAll", std::string());
@@ -925,6 +936,48 @@ static void SetStartWithWindows(bool on) {
         RegDeleteValueW(k, kAppName);
     }
     RegCloseKey(k);
+}
+
+// Windows can switch a startup entry off (Task Manager > Startup apps, or on its own) without removing it: it keeps
+// that in Explorer\StartupApproved\Run - an odd first byte means off
+static const wchar_t* kStartupApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+enum StartState { START_OFF, START_ON, START_DISABLED_BY_WINDOWS, START_WRONG_PATH };
+static StartState StartWithWindowsState() {
+    HKEY k; wchar_t buf[2048] = {}; DWORD sz = sizeof(buf), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return START_OFF;
+    LSTATUS r = RegQueryValueExW(k, kAppName, nullptr, &type, (BYTE*)buf, &sz); RegCloseKey(k);
+    if (r != ERROR_SUCCESS) return START_OFF;
+    std::wstring want = L"\"" + ExePathW() + L"\" --tray";
+    if (_wcsicmp(buf, want.c_str()) != 0) return START_WRONG_PATH;
+    BYTE ap[16] = {}; DWORD asz = sizeof(ap);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedKey, 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+        r = RegQueryValueExW(k, kAppName, nullptr, nullptr, ap, &asz); RegCloseKey(k);
+        if (r == ERROR_SUCCESS && asz >= 1 && (ap[0] & 1)) return START_DISABLED_BY_WINDOWS;
+    }
+    return START_ON;
+}
+// "Fix start with Windows": write the entry again and switch it back on where Windows had switched it off
+static bool RepairStartWithWindows() {
+    SetStartWithWindows(true);
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kStartupApprovedKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+        BYTE on[12] = {0x02};                                   // 02 = enabled, no "disabled at" time
+        RegSetValueExW(k, kAppName, 0, REG_BINARY, on, sizeof(on));
+        RegCloseKey(k);
+    }
+    return StartWithWindowsState() == START_ON;
+}
+// One line per start from Windows' startup list, so it's clear whether Windows launched ANTI OCD at all
+static void StartupLog(const std::string& line) {
+    fs::path f = DataDir() / L"startup.log";
+    std::string old; ReadFileAll(f, old);
+    std::vector<std::string> lines; size_t i = 0;
+    while (i < old.size()) { size_t e = old.find('\n', i); if (e == std::string::npos) e = old.size(); if (e > i) lines.push_back(old.substr(i, e - i)); i = e + 1; }
+    SYSTEMTIME st; GetLocalTime(&st);
+    lines.push_back(Fmt("%04d-%02d-%02d %02d:%02d:%02d  ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond) + line);
+    if (lines.size() > 60) lines.erase(lines.begin(), lines.end() - 60);
+    std::string out; for (auto& l : lines) out += l + "\n";
+    WriteFileAtomic(f, out);
 }
 
 static fs::path BackupDir() {
@@ -1956,6 +2009,7 @@ static void ObsWorker() {
 // Built-in recorder (beta) - used instead of OBS when Settings > Recording > Recorder is "Built-in".
 // Same jobs as OBS (start / pause / resume / stop); one recording at a time.
 static std::mutex                      g_brMx;
+static bool OvlForRecording(rec::OvlShot& o);   // overlay.inc
 static std::unique_ptr<rec::Recorder>  g_br;          // the recording running now
 static std::string                     g_brGameId;    // whose ("" = the settings test)
 static std::map<std::string, int>      g_brFails;     // failed starts this session (stop retrying after 3)
@@ -2025,6 +2079,7 @@ static void BuiltinRecJob(ObsJobType t, const Game* g) {
         std::string id = g->id, name = g->name;
         bool rename = S.renameRecordings;
         r->log = BrLog;
+        r->overlay = OvlForRecording;
         r->onStarted = [id, name]() {
             { std::lock_guard<std::mutex> lk2(g_obsMx); g_obsRecordingId = id; g_obsProblem.clear(); g_obsStatus = "Recording " + name; }
             PushToast("Recording " + name, 1);
@@ -4982,7 +5037,7 @@ static void DrawSidebar(float width) {
 }
 
 // ------------------------------------------------------------- recordings
-struct RecFile { std::wstring path; std::string name; int64_t mtime; uint64_t size; };
+struct RecFile { std::wstring path; std::string name; int64_t mtime; uint64_t size; bool cloud = false; };
 static std::string          g_recFor;
 static std::vector<RecFile> g_recFiles;
 static double               g_recScanTime = -100.0;
@@ -5027,6 +5082,7 @@ static void ScanRecordings(const Game& g) {
         RecFile f;
         f.path = it->path().wstring();
         f.name = W2U(prefix + fs::relative(it->path(), rp, ec).wstring());
+        f.cloud = !prefix.empty();
         f.mtime = (int64_t)(ft / 10000000ULL) - 11644473600LL;
         f.size = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
         g_recFiles.push_back(std::move(f));
@@ -5161,6 +5217,52 @@ static void StartResort(const std::string& gameId) {
     }).detach();
 }
 
+// ---- deleting one video / screenshot from the list
+static RecFile g_recDel; static bool g_openRecDel = false;
+static bool HasRecycleBin(const std::wstring& path) {
+    wchar_t root[MAX_PATH]; if (!GetVolumePathNameW(path.c_str(), root, MAX_PATH)) return false;
+    SHQUERYRBINFO qi{}; qi.cbSize = sizeof(qi);
+    return SUCCEEDED(SHQueryRecycleBinW(root, &qi)) && GetDriveTypeW(root) == DRIVE_FIXED;
+}
+static void DeleteRecFile(const RecFile& f) {
+    std::thread([f]() {
+        bool recycle = HasRecycleBin(f.path), ok;
+        if (recycle) {
+            std::wstring from = f.path; from.push_back(L'\0');                 // double-null terminated
+            SHFILEOPSTRUCTW op{}; op.wFunc = FO_DELETE; op.pFrom = from.c_str();
+            op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+            ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted && GetFileAttributesW(f.path.c_str()) == INVALID_FILE_ATTRIBUTES;
+        } else ok = DeleteFileW(f.path.c_str()) != 0;
+        std::string nm = W2U(fs::path(f.path).filename().wstring());
+        if (ok) PushToast(recycle ? "Moved " + nm + " to the Recycle Bin" : "Deleted " + nm, 0);
+        else PushToast("Couldn't delete " + nm + " - is it still being recorded, or open in a player?", 2);
+        g_recRescan = true;
+    }).detach();
+}
+static void AskDeleteRec(const RecFile& f) { g_recDel = f; g_openRecDel = true; }
+static void DrawDeleteRec() {
+    if (g_openRecDel) { ImGui::OpenPopup("Delete this file?"); g_openRecDel = false; }
+    BeginModalCentered(Sc(520));
+    if (!ImGui::BeginPopupModal("Delete this file?", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::PushTextWrapPos(Sc(480));
+    ImGui::TextWrapped("%s", g_recDel.name.c_str());
+    ImGui::PushFont(F_Small); ImGui::TextDisabled("%s  -  %s", FmtSize(g_recDel.size).c_str(), FmtAgo(g_recDel.mtime).c_str()); ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, Sc(4)));
+    static std::wstring rbFor; static bool rb = false;
+    if (rbFor != g_recDel.path) { rbFor = g_recDel.path; rb = HasRecycleBin(g_recDel.path); }
+    if (rb) ImGui::TextWrapped(g_recDel.cloud ? "It goes to the Recycle Bin, and Google Drive removes it from Drive too."
+                                              : S.cloudMove ? "It goes to the Recycle Bin, so you can still get it back. It won't be moved to Google Drive."
+                                                            : "It goes to the Recycle Bin, so you can still get it back.");
+    else if (g_recDel.cloud) ImGui::TextWrapped("It's deleted from Google Drive. Drive keeps deleted files in its Trash for 30 days.");
+    else ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1), "This drive has no Recycle Bin - the file is deleted for good.");
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, Sc(8)));
+    if (AccentButton("Delete")) { DeleteRecFile(g_recDel); ImGui::CloseCurrentPopup(); }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 static void DrawRecordingsTab(Game& g) {
     if (g.recordingsDir.empty()) {
         ImGui::TextDisabled("No recordings folder set for this game yet.");
@@ -5247,7 +5349,7 @@ static void DrawRecordingsTab(Game& g) {
     uint64_t total = 0;
     for (auto& f : g_recFiles) total += f.size;
     ImGui::PushFont(F_Small);
-    ImGui::TextDisabled("%d file%s  -  %s   (double-click to open)", (int)g_recFiles.size(), g_recFiles.size() == 1 ? "" : "s", FmtSize(total).c_str());
+    ImGui::TextDisabled("%d file%s  -  %s   (double-click to open, right-click to delete)", (int)g_recFiles.size(), g_recFiles.size() == 1 ? "" : "s", FmtSize(total).c_str());
     ImGui::PopFont();
 
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_PadOuterX;
@@ -5267,9 +5369,14 @@ static void DrawRecordingsTab(Game& g) {
                 ImGui::TableNextColumn();
                 ImGui::Selectable(f.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
                 if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) OpenInExplorer(f.path);
+                bool moving = !f.cloud && !CloudIdle();          // the mover may be on this one right now
+                if (ImGui::IsItemHovered() && !moving && ImGui::IsKeyPressed(ImGuiKey_Delete)) AskDeleteRec(f);
                 if (ImGui::BeginPopupContextItem("##recctx")) {
                     if (ImGui::MenuItem("Open")) OpenInExplorer(f.path);
                     if (ImGui::MenuItem("Show in folder")) SelectInExplorer(f.path);
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Delete...", "Del", false, !moving)) AskDeleteRec(f);
+                    if (moving && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Wait until moving to Google Drive has finished");
                     ImGui::EndPopup();
                 }
                 ImGui::TableNextColumn(); ImGui::TextDisabled("%s", FmtAgo(f.mtime).c_str());
@@ -6773,11 +6880,13 @@ static void AchRow(int appid, AchDef& a, bool reveal) {
     dl->AddLine(ImVec2(p.x, p.y + rowH), ImVec2(right, p.y + rowH), U32(Mix(V4(S.bg), V4(S.text), 0.07f)));
 }
 
+static void DrawEmuConfigOffer(Game& g);   // emu_ach.inc
 static void DrawAchievementsTab(Game& g) {
     ImGui::BeginChild("##achscroll", ImVec2(0, 0));
     ImGui::Dummy(ImVec2(0, Sc(4)));
     AchState* st = nullptr;
     if (EmuActive(g)) st = &g_ach[g.id];      // (Steam's own achievement files are never read)
+    if (!st) DrawEmuConfigOffer(g);           // GSE / Goldberg without an achievement list: offer to make it
     bool steamHas = st && !st->list.empty();
     bool fromRecord = st && st->source == 1;
     if (steamHas || fromRecord) SectionLabel(fromRecord ? "ACHIEVEMENTS" : "STEAM ACHIEVEMENTS");
@@ -7531,23 +7640,6 @@ static void DrawMain() {
     // Tabs
     auto tabFlag = [&](int i) { return (freshPage && S.defaultTab == i) || g_selectTab == i ? ImGuiTabItemFlags_SetSelected : 0; };
     if (ImGui::BeginTabBar("##tabs")) {
-        if (ImGui::BeginTabItem("  Notes  ", nullptr, tabFlag(0))) { TabMark();
-            ImGui::Dummy(ImVec2(0, Sc(2)));
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, V4(S.panel));
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Sc(14), Sc(12)));
-            ImVec2 sz(-FLT_MIN, std::max(Sc(160), ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing() - Sc(4)));
-            if (ImGui::InputTextMultiline("##notes", &g.notes, sz, ImGuiInputTextFlags_AllowTabInput)) {
-                g.notesDirty = true; g.notesEditTime = ImGui::GetTime();
-            }
-            bool editing = ImGui::IsItemActive();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor();
-            ImGui::PushFont(F_Small);
-            if (g.notes.empty() && !editing) ImGui::TextDisabled("Click above to write notes - routes, codes, where you left off, anything.");
-            else ImGui::TextDisabled(g.notesDirty ? "Saving..." : "Saved automatically");
-            ImGui::PopFont();
-            ImGui::EndTabItem();
-        }
         if (!(S.hiddenTabs & 1) && ImGui::BeginTabItem("  Info  ", nullptr, tabFlag(1))) { TabMark();
             DrawGameInfoTab(g);
             ImGui::EndTabItem();
@@ -7593,6 +7685,23 @@ static void DrawMain() {
                 DetailRow("Total seconds", Fmt("%lld", (long long)g.totalSeconds));
                 ImGui::EndTable();
             }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("  Notes  ", nullptr, tabFlag(0))) { TabMark();
+            ImGui::Dummy(ImVec2(0, Sc(2)));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, V4(S.panel));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Sc(14), Sc(12)));
+            ImVec2 sz(-FLT_MIN, std::max(Sc(160), ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing() - Sc(4)));
+            if (ImGui::InputTextMultiline("##notes", &g.notes, sz, ImGuiInputTextFlags_AllowTabInput)) {
+                g.notesDirty = true; g.notesEditTime = ImGui::GetTime();
+            }
+            bool editing = ImGui::IsItemActive();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            ImGui::PushFont(F_Small);
+            if (g.notes.empty() && !editing) ImGui::TextDisabled("Click above to write notes - routes, codes, where you left off, anything.");
+            else ImGui::TextDisabled(g.notesDirty ? "Saving..." : "Saved automatically");
+            ImGui::PopFont();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -8375,16 +8484,37 @@ static void DrawSettings() {
                     static const char* corners[] = {"Bottom right", "Bottom left", "Top right", "Top left"};
                     ImGui::SetNextItemWidth(Sc(180)); if (ImGui::Combo("Corner", &S.popupCorner, corners, IM_ARRAYSIZE(corners))) changed = true;
                     ImGui::SetNextItemWidth(Sc(180)); if (ImGui::SliderInt("Seconds on screen", &S.popupSecs, 2, 15)) changed = true;
+                    static const char* styles[] = {"Card", "Card with a character", "Sticker", "Manga panel", "Dreamy pastel", "Maid cafe"};
+                    ImGui::SetNextItemWidth(Sc(240)); if (ImGui::Combo("Style", &S.popupStyle, styles, 6)) changed = true;
+                    HelpTip("Card: the plain one, in your look's colours.\nCard with a character: your picture in the corner with a speech bubble.\n"
+                            "Sticker, Manga panel, Dreamy pastel, Maid cafe: decorated popups with your picture as a die-cut sticker. "
+                            "Press \"Show a test popup\" to see each one.");
+                    if (S.popupStyle >= 1) {
+                        ImGui::Indent(Sc(28));
+                        ImGui::TextUnformatted("Picture (a PNG with a see-through background works best)");
+                        std::string defPic = "(mascot.png in ANTI OCD's data folder)";
+                        if (PathField("##mascotpic", defPic.c_str(), &S.mascotImage, false, L"Choose the character's picture", Sc(420), L"Pictures (*.png;*.webp;*.jpg)\0*.png;*.webp;*.jpg;*.jpeg\0")) changed = true;
+                        if (!MascotImage()) { ImGui::PushFont(F_Small); ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.35f, 1), S.popupStyle == 1 ? "No picture yet - without one, the usual card shows." : "No picture yet - the popup shows without a character."); ImGui::PopFont(); }
+                        ImGui::TextUnformatted("She says"); ImGui::SameLine(); ImGui::SetNextItemWidth(Sc(220));
+                        if (ImGui::InputText("##mascotsay", &S.mascotText)) changed = true;
+                        if (S.popupStyle >= 2) { ImGui::SameLine(); ImGui::TextDisabled("(\"Good job!\" = each style's own wording)"); }
+                        ImGui::TextUnformatted("Her sound (.wav or .mp3)");
+                        if (PathField("##mascotsnd", "(mascot.wav / .mp3 in the data folder, else the usual sound)", &S.mascotSound, false, L"Choose her sound", Sc(420), L"Sounds (*.wav;*.mp3;*.m4a;*.wma)\0*.wav;*.mp3;*.m4a;*.wma\0")) changed = true;
+                        ImGui::SameLine(); if (ImGui::Button("Hear it##m")) { if (!PlaySoundFile(MascotSoundPath())) PushToast("No sound for her yet - pick a .wav or .mp3", 0); }
+                        if (ImGui::Checkbox("In a left corner, mirror her so she faces the screen", &S.mascotFlip)) changed = true;
+                        if (ImGui::Button("Open the data folder")) OpenInExplorer(DataDir().wstring());
+                        ImGui::Unindent(Sc(28));
+                    }
                 }
                 ImGui::EndDisabled();
                 if (ImGui::Checkbox("Play a sound", &S.achSound)) changed = true;
                 ImGui::BeginDisabled(!S.achSound);
                 ImGui::Indent();
-                if (PathField("##achsnd", "(the built-in chime)", &S.achSoundFile, false, L"Choose a .wav sound", Sc(420), L"Sounds (*.wav)\0*.wav\0")) changed = true;
+                if (PathField("##achsnd", "(the built-in chime)", &S.achSoundFile, false, L"Choose a sound", Sc(420), L"Sounds (*.wav;*.mp3;*.m4a;*.wma)\0*.wav;*.mp3;*.m4a;*.wma\0")) changed = true;
                 ImGui::SameLine();
                 if (ImGui::Button("Hear it")) { bool was = S.achSound; S.achSound = true; PlayChime(); S.achSound = was; }
                 if (!S.achSoundFile.empty()) { ImGui::SameLine(); if (ImGui::Button("Use the chime")) { S.achSoundFile.clear(); changed = true; } }
-                ImGui::PushFont(F_Small); ImGui::TextDisabled("Your own sound has to be a .wav file."); ImGui::PopFont();
+                ImGui::PushFont(F_Small); ImGui::TextDisabled("Your own sound can be a .wav or .mp3 file."); ImGui::PopFont();
                 ImGui::Unindent();
                 ImGui::EndDisabled();
                 if (ImGui::Checkbox("Save a screenshot the moment an achievement unlocks (a souvenir)", &S.achShot)) changed = true;
@@ -8603,7 +8733,7 @@ static void DrawSettings() {
                 changed |= ImGui::Checkbox("Last played", &S.showStat[1]); ImGui::SameLine();
                 changed |= ImGui::Checkbox("Sessions", &S.showStat[2]); ImGui::SameLine();
                 changed |= ImGui::Checkbox("Average session", &S.showStat[3]);
-                ImGui::TextDisabled("Tabs (Notes always stays):");
+                ImGui::TextDisabled("Tabs (Notes, the last one, always stays):");
                 {
                     static const char* tn[] = {"Info", "Activity", "Recordings", "Details", "Achievements", "Performance"};
                     for (int i = 0; i < 6; i++) {
@@ -8659,7 +8789,28 @@ static void DrawSettings() {
                 ImGui::PopTextWrapPos();
                 ImGui::Unindent();
                 ImGui::PopFont();
-                if (ImGui::Checkbox("Start with Windows (in the tray)", &S.startWithWindows)) { SetStartWithWindows(S.startWithWindows); changed = true; }
+                if (ImGui::Checkbox("Start with Windows", &S.startWithWindows)) { SetStartWithWindows(S.startWithWindows); changed = true; }
+                if (S.startWithWindows) {
+                    ImGui::Indent(Sc(28));
+                    {
+                        static StartState st = START_ON; static ULONGLONG at = 0;
+                        if (GetTickCount64() - at > 3000) { st = StartWithWindowsState(); at = GetTickCount64(); }
+                        ImGui::PushFont(F_Small);
+                        if (st == START_ON) ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1), "Windows has it in its startup list, switched on.");
+                        else if (st == START_DISABLED_BY_WINDOWS) ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.35f, 1), "Windows has it switched OFF (Task Manager > Startup apps) - so it doesn't start.");
+                        else ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.35f, 1), st == START_WRONG_PATH ? "The startup entry points at another copy of ANTI OCD." : "The startup entry is missing.");
+                        ImGui::PopFont();
+                        if (ImGui::Button("Fix start with Windows")) {
+                            bool ok = RepairStartWithWindows(); at = 0;
+                            PushToast(ok ? "Start with Windows is set again - ANTI OCD starts next time you sign in" : "Couldn't set it - Windows may be blocking startup apps here", ok ? 1 : 2);
+                        }
+                        HelpTip("Writes ANTI OCD's startup entry again, pointing at this exe,\nand switches it back on if Windows or Task Manager had switched it off.\n"
+                                "Each start from Windows is noted in startup.log in the data folder.");
+                    }
+                    changed |= ImGui::Checkbox("Open the window too (otherwise it waits in the tray, by the clock)", &S.startShow);
+                    ImGui::PushFont(F_Small); ImGui::TextDisabled("Windows can switch startup apps off in Task Manager > Startup apps - if it doesn't start, look there."); ImGui::PopFont();
+                    ImGui::Unindent(Sc(28));
+                }
                 changed |= ImGui::Checkbox("Hide launcher when a game starts", &S.minimizeOnLaunch);
                 changed |= ImGui::Checkbox("Remind me to start recording before a game launches", &S.recordReminder);
                 ImGui::PushFont(F_Small);
@@ -8829,6 +8980,11 @@ static void DrawSettings() {
                         if (ImGui::Combo("##recfps", &fi, fl, 2)) { S.recFps = fi ? 60 : 30; changed = true; }
                         HelpTip("30 fps makes files roughly a third smaller; 60 fps is smoother");
                     }
+                    ImGui::Dummy(ImVec2(0, Sc(4)));
+                    changed |= ImGui::Checkbox("Show achievement popups in recordings", &S.recPopups);
+                    HelpTip("The recording only has the game's window in it, so ANTI OCD's popup (on top of the game) wouldn't be in it - "
+                            "this draws it into the video, in the same corner, the moment you unlock something. Only achievements, "
+                            "and only when the on-screen popup is on (Settings > Achievements).");
                     ImGui::Dummy(ImVec2(0, Sc(4)));
                     SectionLabel("FILE SIZE & QUALITY");
                     {
@@ -9162,6 +9318,17 @@ static void DrawSettings() {
                 ImGui::Unindent();
                 ImGui::EndDisabled();
                 changed |= ImGui::Checkbox("Test every backup after making it", &S.backupVerify);
+                {
+                    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Restoring a backup, its achievements:"); ImGui::SameLine();
+                    ImGui::SetNextItemWidth(Sc(330));
+                    changed |= ImGui::Combo("##achrest", &S.achRestore, kAchRestoreModes, 3);
+                    HelpTip("Saves go back to how they were in the backup, but achievements only ever add up.\n\n"
+                            "Add: anything unlocked in either the backup or this PC stays unlocked (earliest unlock time kept), and progress "
+                            "and stats keep the higher number - restoring an old save never takes an achievement away.\n"
+                            "Replace: the backup's record and stats go back exactly as they were (to undo a cheated unlock, say).\n"
+                            "Leave alone: achievements here aren't touched.\n\n"
+                            "Each restore first zips what's here now, achievements included, so all three can be undone. You can also pick per restore.");
+                }
                 HelpTip("Opens the new zip and checks every file in it. A backup that fails the test never replaces the one you had.");
                 changed |= ImGui::Checkbox("When a game comes back or is added, offer to put its backed-up saves back", &S.offerRestore);
                 HelpTip("Restored from Archived or Removed games, reinstalled, or added on a new PC whose backups folder (e.g. Google Drive) has its saves. Only asks if the backup has saves this PC doesn't.");
@@ -9691,6 +9858,9 @@ static void DrawUI() {
     DrawRestoreSaves();
     DrawConflict();
     DrawScan();
+    DrawEmuConfigPopup();
+    DrawSwitchEmuPopup();
+    DrawDeleteRec();
     DrawRandom();
     DrawDupes();
     DrawSetup();
@@ -9756,6 +9926,7 @@ static void ShowMainWindow() {
     SetForegroundWindow(g_hwnd);
 }
 
+static bool g_trayOk = false; static UINT g_msgTaskbarCreated = 0;
 static void AddTrayIcon(HINSTANCE hInst) {
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hwnd;
@@ -9764,7 +9935,18 @@ static void AddTrayIcon(HINSTANCE hInst) {
     g_nid.uCallbackMessage = WM_TRAY;
     g_nid.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     wcscpy_s(g_nid.szTip, L"ANTI OCD - tracking playtime");
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_trayOk = Shell_NotifyIconW(NIM_ADD, &g_nid) != 0;
+    // Explorer (re)starting sends this: at logon ANTI OCD can be up before the taskbar is, and the icon has to be added again
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    ChangeWindowMessageFilterEx(g_hwnd, g_msgTaskbarCreated, MSGFLT_ALLOW, nullptr);     // also reaches it when run as admin
+}
+// Called every 200 ms: no icon yet (the taskbar wasn't ready) - keep trying; after a minute without one, show the window
+// so ANTI OCD is never running where you can't see or reach it
+static void TrayRetryTick() {
+    static int ticks = 0;
+    if (g_trayOk) return;
+    if (++ticks % 10 == 0) g_trayOk = Shell_NotifyIconW(NIM_ADD, &g_nid) != 0;
+    if (!g_trayOk && ticks == 300 && !IsWindowVisible(g_hwnd)) ShowMainWindow();
 }
 
 static void RememberPlacement() {
@@ -9778,6 +9960,7 @@ static void RememberPlacement() {
 
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
+    if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) { g_trayOk = Shell_NotifyIconW(NIM_ADD, &g_nid) != 0; return 0; }
     switch (msg) {
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) return 0;
@@ -9836,7 +10019,7 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         else if (wParam == 0xA0E) ShotHotkey();
         return 0;
     case WM_TIMER:
-        if (wParam == 0xBAD) { BadgeTick(); TrayTick(); return 0; }
+        if (wParam == 0xBAD) { BadgeTick(); TrayTick(); TrayRetryTick(); return 0; }
         break;
     case WM_TRAY:
         if (LOWORD(lParam) == NIN_BALLOONUSERCLICK && g_balloonIsWeekly) { ShowMainWindow(); g_openWeekly = true; }
@@ -10009,13 +10192,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         }
         return 0;
     }
-    bool startInTray = (cmdLine && wcsstr(cmdLine, L"--tray")) || !playId.empty();
+    bool fromStartup = cmdLine && wcsstr(cmdLine, L"--tray");
     if (!playId.empty()) g_pendingPlayId = W2U(playId);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ImGui_ImplWin32_EnableDpiAwareness();
 
     LoadSettings();
+    bool startInTray = (fromStartup && !S.startShow) || !playId.empty();
     if (S.look == LOOK_REMOVED_3) ApplyLook(LOOK_ORIGINAL);      // the Bookshelf look is gone: back to your own colours
     if (S.look) { ApplyLookPalette(S.look); g_showHome = true; }
     g_showHome = S.gridView || S.look != 0;
@@ -10060,8 +10244,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     g_dpiScale = ImGui_ImplWin32_GetDpiScaleForHwnd(g_hwnd);
     ApplyTitleBarTheme();
 
-    if (!CreateDeviceD3D(g_hwnd)) {
+    if (fromStartup) StartupLog("started by Windows");
+    bool d3dOk = CreateDeviceD3D(g_hwnd);
+    for (int tries = 0; !d3dOk && fromStartup && tries < 30; tries++) {      // at logon the graphics driver can be a little late
+        CleanupDeviceD3D(); Sleep(2000); d3dOk = CreateDeviceD3D(g_hwnd);
+    }
+    if (!d3dOk) {
         CleanupDeviceD3D();
+        if (fromStartup) StartupLog("gave up: DirectX 11 wasn't available");
         MessageBoxW(nullptr, L"Could not initialise DirectX 11.", kAppName, MB_ICONERROR);
         return 1;
     }

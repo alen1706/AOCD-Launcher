@@ -61,6 +61,11 @@ Your own colours are kept aside while you use another look and come back when yo
 - **Restore** any backup from the game's page. The saves that are there now are zipped first ("Before Restore - …"), and files that aren't in the backup are left alone.
 - **Newer saves in a backup?** Before a game starts, ANTI OCD checks whether the newest backup has newer saves than this PC (played on another PC, backups synced through Google Drive) and offers to restore them first.
 - **Saves in a backup?** When a game comes back (from Archived or Removed games, a reinstall) or is added on a PC whose backups folder has its saves (e.g. a new PC with Google Drive), and its save folder is empty or older than the backup, ANTI OCD offers to put the backup back. It never restores without asking, and zips whatever is there first.
+- **Character popup** (Settings → Achievements → Style: *Card with a character*): a picture of your choice stands in the corner with a speech bubble ("Good job!", editable) and her own sound (.wav or .mp3), with the achievement card in front. Put `mascot.png` (see-through background) and `mascot.wav`/`.mp3` in ANTI OCD's data folder, or pick files in Settings. No picture is included. Unlock sounds can now be .mp3 too.
+- **Decorated popup styles**: *Sticker*, *Manga panel*, *Dreamy pastel* and *Maid café* (Settings → Achievements → Style) – your picture becomes a die-cut sticker with a white edge, each style has its own speech bubble and wording (or yours), and the whole thing mirrors for left corners. Their fixed parts are pictures in `res/pop`, made by `tools/gen_layers.py`; the fonts in `res/fonts` are open-licence fonts cut down to Latin and renamed (see `res/fonts/OFL.txt`). Titles in other scripts fall back to Segoe UI.
+- **Achievement popups in recordings**: the built-in recorder records only the game's window, so ANTI OCD draws the achievement popup (either style) into the video itself, in the same corner and with the same slide-in. Settings → Recording → *Show achievement popups in recordings* (on by default).
+- **Cracks that record nothing** (FLT, SteamLAN – also found in Unreal's `Engine\Binaries\ThirdParty\Steamworks` folder): the Achievements tab says why there's nothing to show, and if the game folder ships a Goldberg version of the crack (e.g. `NoDVD\Goldberg`), offers to switch to it – the old files go into a backup folder (nothing deleted), and the Steam ID / name / language are carried over so saves stay put. Without a Goldberg version in the folder, *Use a GSE / Goldberg DLL…* puts in one you pick (checked: right name, right bitness, a Goldberg/GSE build); the DLC the old crack unlocked carry over.
+- **Achievements are kept apart from the save.** A backup holds the emulator's achievement record (and GSE / Goldberg's `stats` folder) next to the save, from the same moment. On restore the save goes back as it was, but by default the backup's achievements are **added** to the ones on this PC: anything unlocked in either stays unlocked (earliest unlock time kept), progress and stats keep the higher number, so restoring an older save never takes an achievement away. *Replace* (put the backup's record and stats back exactly) and *Leave alone* can be picked per restore; the default is in **Settings → Backups**. Adding works for JSON records (GSE, Goldberg, EMPRESS) and one-section-per-achievement `.ini` records (CODEX, RUNE, CreamAPI …); for other formats this PC's record is kept and you're told what the backup has that it doesn't.
 - **Registry saves** — for games that save in the Windows registry (found through Ludusavi's list), the key is exported into the backup and imported again on restore.
 - If the game runs through a Steam emulator, its achievement file goes into the zip too.
 - **Save inspector**: shows what's inside many save files (titles, progress, values you can turn into achievements). Includes a decryptor for Capcom's DSSS/"Lime" saves (e.g. Resident Evil 4 remake), ported from [LimebrellaSharp](https://github.com/mi5hmash/LimebrellaSharp) — it decrypts your own saves with your own Steam account ID.
@@ -100,7 +105,7 @@ Recording can start automatically with a game or by hand. While recording you ge
 - a global hotkey, **Ctrl+Alt+R**, to stop (or start) recording,
 - a red tray icon with a *Stop recording* item, and a red bar with a Stop button inside ANTI OCD.
 
-Recordings can be moved to Google Drive (via Google Drive for desktop) and renamed by date.
+Recordings can be moved to Google Drive (via Google Drive for desktop) and renamed by date. A single video or screenshot can be deleted from a game's Recordings tab (right-click → Delete…, or the Del key): it goes to the Recycle Bin and is never moved to Drive.
 
 ### While you play
 - **Pause hotkey** (default Ctrl+Alt+P) freezes the game's processes and stops its playtime — for games without a pause button.
@@ -123,6 +128,9 @@ Recordings can be moved to Google Drive (via Google Drive for desktop) and renam
 - If ANTI OCD ever crashes it writes `crash.log` (where it crashed and what it was doing) to its data folder.
 
 ---
+
+
+**GSE / Goldberg without an achievement list?** These emulators only record achievements listed in `steam_settings\achievements.json` (what "generate emu config" makes). When a game's emulator has none, its Achievements tab offers **Create the achievement list…**: ANTI OCD takes the list from Steam's public achievement page (internal names, titles, descriptions, hidden flags, pictures), shows it to you, and writes `steam_settings\achievements.json` plus `steam_settings\images` only when you click. An existing file is kept as `achievements.json.before-anti-ocd`.
 
 ## Running it
 
@@ -250,5 +258,8 @@ third_party/      Dear ImGui, nlohmann/json, miniz
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the license texts.
 
+## License
+<!-- Pick a license and add a LICENSE file, e.g. MIT: https://choosealicense.com/licenses/mit/ -->
+*To be decided.*
 
 ANTI OCD is not affiliated with Valve, Epic Games, Rockstar Games, Capcom, OBS Project, Twitch/IGDB or SteamGridDB. Game names and artwork belong to their owners.

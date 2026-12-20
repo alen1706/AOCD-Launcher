@@ -23,3 +23,31 @@ BEGIN
     VALUE "Translation", 0x409, 1200
   END
 END
+
+// character popups: picture layers (3000 + style*10 + part) and fonts (3100+)
+3001 RCDATA "pop/sticker_card.png"
+3002 RCDATA "pop/sticker_cardtop.png"
+3003 RCDATA "pop/sticker_bubble.png"
+3004 RCDATA "pop/sticker_front.png"
+3010 RCDATA "pop/manga_back.png"
+3011 RCDATA "pop/manga_card.png"
+3012 RCDATA "pop/manga_cardtop.png"
+3013 RCDATA "pop/manga_bubble.png"
+3014 RCDATA "pop/manga_front.png"
+3015 RCDATA "pop/manga_bubbletext.png"
+3020 RCDATA "pop/dreamy_back.png"
+3021 RCDATA "pop/dreamy_card.png"
+3022 RCDATA "pop/dreamy_cardtop.png"
+3023 RCDATA "pop/dreamy_bubble.png"
+3024 RCDATA "pop/dreamy_front.png"
+3031 RCDATA "pop/maid_card.png"
+3032 RCDATA "pop/maid_cardtop.png"
+3033 RCDATA "pop/maid_bubble.png"
+3034 RCDATA "pop/maid_front.png"
+3100 RCDATA "fonts/AOCDRoundedBold.ttf"
+3101 RCDATA "fonts/AOCDRounded.ttf"
+3102 RCDATA "fonts/AOCDBubbleHeavy.ttf"
+3103 RCDATA "fonts/AOCDBubbleBold.ttf"
+3104 RCDATA "fonts/AOCDShout.ttf"
+3105 RCDATA "fonts/AOCDSoftBold.ttf"
+3106 RCDATA "fonts/AOCDScript.ttf"

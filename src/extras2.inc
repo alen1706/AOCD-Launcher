@@ -189,8 +189,10 @@ static std::vector<SgThumb> g_sgList;
 static std::atomic<int> g_sgState{0};        // 0 idle, 1 searching, 2 list ready, 3 failed, 4 downloading the picked one
 static std::string g_sgMsg, g_sgPicked;      // picked: the file name in the art folder, when done
 static int g_sgKind = 0;                     // 0 cover, 1 banner, 2 logo, 3 icon
+static std::atomic<int> g_sgGen{0};         // which search is the current one
 static std::string g_sgFor; static bool g_openSg = false;
 static void SgClear() {
+    g_sgGen++;                               // a search still running stops
     std::lock_guard<std::mutex> lk(g_sgMx);
     for (auto& t : g_sgList) if (t.tex) t.tex->Release();
     g_sgList.clear();
@@ -198,29 +200,33 @@ static void SgClear() {
 static void SgSearch(const std::string& name, int sgdbId, int steamId, int kind) {
     SgClear(); g_sgState = 1; g_sgMsg = "Looking on SteamGridDB...";
     std::string key = S.sgdbKey, tb = S.metaTestBase;
+    int gen = ++g_sgGen;
     std::thread([=]() {
         std::vector<std::wstring> h = {L"Authorization: Bearer " + U2W(key)};
         int id = sgdbId;
         if (!id && steamId) { auto r = HttpDo(L"GET", MetaUrl("sgdb", "/api/v2/games/steam/" + std::to_string(steamId), tb), h, ""); try { if (r.status == 200) id = json::parse(r.body)["data"].value("id", 0); } catch (...) {} }
         if (!id) { auto r = HttpDo(L"GET", MetaUrl("sgdb", "/api/v2/search/autocomplete/" + UrlEnc(name), tb), h, ""); try { auto j = json::parse(r.body); if (j["data"].size()) id = j["data"][0].value("id", 0); } catch (...) {} }
+        if (gen != g_sgGen) return;
         if (!id) { g_sgMsg = "SteamGridDB doesn't know this game (or the API key is wrong)"; g_sgState = 3; return; }
         static const char* ep[] = {"grids", "heroes", "logos", "icons"};
         std::string q = kind == 0 ? "?dimensions=600x900&nsfw=false" : "?nsfw=false";
         auto r = HttpDo(L"GET", MetaUrl("sgdb", "/api/v2/" + std::string(ep[kind]) + "/game/" + std::to_string(id) + q, tb), h, "");
         std::vector<SgThumb> list;
         try { json jr = json::parse(r.body); for (auto& x : jr["data"]) { if (list.size() >= 30) break; SgThumb t; t.url = x.value("url", std::string()); t.thumb = x.value("thumb", t.url); t.id = x.value("id", 0); if (!t.url.empty()) list.push_back(t); } } catch (...) {}
+        if (gen != g_sgGen) return;
         if (list.empty()) { g_sgMsg = "No pictures of this kind yet"; g_sgState = 3; return; }
         fs::path cache = DataDir() / L"cache" / L"sgdb"; std::error_code ec; fs::create_directories(cache, ec);
-        { std::lock_guard<std::mutex> lk(g_sgMx); g_sgList = list; }
+        { std::lock_guard<std::mutex> lk(g_sgMx); if (gen != g_sgGen) return; g_sgList = list; }
         g_sgState = 2; g_sgMsg.clear();
         for (size_t i = 0; i < list.size(); i++) {       // thumbnails, one by one
+            if (gen != g_sgGen) return;
             auto tr = HttpDo(L"GET", list[i].thumb, {}, "", 20000);
             if (tr.status != 200 || tr.body.empty()) continue;
             std::string ext = list[i].thumb.find(".png") != std::string::npos ? ".png" : list[i].thumb.find(".webp") != std::string::npos ? ".webp" : ".jpg";
             fs::path f = cache / U2W("t" + std::to_string(list[i].id) + ext);
             if (!WriteFileAtomic(f, tr.body)) continue;
             std::lock_guard<std::mutex> lk(g_sgMx);
-            if (i < g_sgList.size() && g_sgList[i].id == list[i].id) g_sgList[i].file = f;
+            if (gen == g_sgGen && i < g_sgList.size() && g_sgList[i].id == list[i].id) g_sgList[i].file = f;
         }
     }).detach();
 }
@@ -257,8 +263,7 @@ static void DrawSgPicker(Game& d) {
     ImGui::SameLine(); ImGui::TextDisabled("  %s", g_sgMsg.c_str());
     int st = g_sgState;
     if (st == 5) {
-        std::lock_guard<std::mutex> lk(g_sgMx);
-        if (g_sgKind == 0) d.customCover = g_sgPicked; else d.customBanner = g_sgPicked;
+        { std::lock_guard<std::mutex> lk(g_sgMx); if (g_sgKind == 0) d.customCover = g_sgPicked; else d.customBanner = g_sgPicked; }
         g_sgState = 0; g_sgMsg.clear();
         ImGui::CloseCurrentPopup(); ImGui::EndPopup();
         SgClear();
@@ -270,9 +275,10 @@ static void DrawSgPicker(Game& d) {
         std::lock_guard<std::mutex> lk(g_sgMx);
         float tw = g_sgKind == 0 ? Sc(140) : Sc(250), th = g_sgKind == 0 ? Sc(210) : Sc(81);
         int per = std::max(1, (int)((ImGui::GetContentRegionAvail().x + Sc(8)) / (tw + Sc(8))));
+        int budget = 3;                          // pictures decoded per frame - the window stays smooth while they come in
         for (size_t i = 0; i < g_sgList.size(); i++) {
             auto& t = g_sgList[i];
-            if (!t.loaded && !t.file.empty()) { t.loaded = true; t.tex = LoadImageTexture(t.file, t.w, t.h, 400); }
+            if (!t.loaded && !t.file.empty() && budget > 0) { budget--; t.loaded = true; t.tex = LoadImageTexture(t.file, t.w, t.h, 400); }
             if (i % per) ImGui::SameLine(0, Sc(8));
             ImGui::PushID((int)i);
             ImVec2 p = ImGui::GetCursorScreenPos();

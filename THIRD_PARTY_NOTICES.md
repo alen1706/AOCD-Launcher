@@ -119,3 +119,6 @@ SOFTWARE.
 
 ```
 
+## Popup fonts (res/fonts)
+
+The decorated achievement popups use fonts made from Fredoka, Baloo 2, Dela Gothic One, Zen Maru Gothic and Pacifico (and Mochiy Pop One inside the pictures in res/pop), all under the SIL Open Font License 1.1. They are cut down to Latin characters and renamed ("AOCD …"), as the licence asks for modified versions. Copyright lines and the full licence: `res/fonts/OFL.txt`.

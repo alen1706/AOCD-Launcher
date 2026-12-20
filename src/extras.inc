@@ -315,6 +315,160 @@ static bool RegImport(const std::string& data) {
     return ok;
 }
 
+// ---- achievements in a backup
+// Saves are a snapshot - going back to an older one is the point of restoring. Achievements only ever add up, so by
+// default a restore adds the backup's unlocks to the ones here instead of replacing them.
+static const char* kAchRestoreModes[] = {"Add to the ones here", "Replace with the backup's", "Leave the ones here alone"};
+// GSE / Goldberg: <app id>\stats next to achievements.json
+static fs::path AchStatsDirFor(const fs::path& rec) {
+    std::error_code ec;
+    if (rec.empty() || LowerW(rec.filename().wstring()) != L"achievements.json") return {};
+    fs::path d = rec.parent_path() / L"stats";
+    return fs::is_directory(d, ec) ? d : fs::path();
+}
+static bool JTruthy(const nlohmann::json& v) {
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number()) return v.get<double>() != 0;
+    if (v.is_string()) return sa::Truthy(v.get<std::string>());
+    return false;
+}
+// {"API": {"earned": true, "earned_time": ..., "progress": ..}} (GSE, Goldberg, EMPRESS). False = not this shape.
+static bool MergeRecordJson(std::string& cur, const std::string& bak, int& added) {
+    nlohmann::json c = nlohmann::json::parse(cur, nullptr, false), b = nlohmann::json::parse(bak, nullptr, false);
+    if (!c.is_object() || !b.is_object()) return false;
+    for (auto& x : c) if (!x.is_object()) return false;
+    for (auto& x : b) if (!x.is_object()) return false;
+    nlohmann::json orig = c;
+    auto earned = [](const nlohmann::json& o) { for (const char* k : {"earned", "achieved", "unlocked"}) if (o.contains(k)) return JTruthy(o[k]); return false; };
+    std::map<std::string, std::string> lower;
+    for (auto it = c.begin(); it != c.end(); ++it) lower[sa::Lower(it.key())] = it.key();
+    for (auto it = b.begin(); it != b.end(); ++it) {
+        const nlohmann::json& bo = it.value();
+        auto l = lower.find(sa::Lower(it.key()));
+        if (l == lower.end()) { c[it.key()] = bo; lower[sa::Lower(it.key())] = it.key(); if (earned(bo)) added++; continue; }
+        nlohmann::json& co = c[l->second];
+        bool be = earned(bo), ce = earned(co);
+        if (be && !ce) {
+            nlohmann::json was = co; co = bo; added++;
+            for (const char* k : {"progress"}) if (was.contains(k) && was[k].is_number() && co.contains(k) && co[k].is_number() && was[k].get<double>() > co[k].get<double>()) co[k] = was[k];
+            continue;
+        }
+        if (be && ce) for (const char* k : {"earned_time", "unlock_time", "time"})
+            if (bo.contains(k) && co.contains(k) && bo[k].is_number() && co[k].is_number() && bo[k].get<double>() > 0 && (co[k].get<double>() <= 0 || bo[k].get<double>() < co[k].get<double>())) co[k] = bo[k];
+        for (const char* k : {"progress"})
+            if (bo.contains(k) && co.contains(k) && bo[k].is_number() && co[k].is_number() && bo[k].get<double>() > co[k].get<double>()) co[k] = bo[k];
+    }
+    if (c != orig) cur = c.dump(4);
+    return true;
+}
+// One section per achievement with an Achieved key (CODEX, RUNE, CreamAPI, Online-Fix, SKIDROW...). False = not this shape.
+static bool MergeRecordIni(std::string& cur, const std::string& bak, int& added) {
+    if (cur.find('\0') != std::string::npos || bak.find('\0') != std::string::npos) return false;      // UTF-16: leave it
+    struct Sec { std::string name; std::vector<std::string> lines; };
+    auto trim = [](std::string s) { size_t a = s.find_first_not_of(" \t\r"), z = s.find_last_not_of(" \t\r"); return a == std::string::npos ? std::string() : s.substr(a, z - a + 1); };
+    auto parse = [&](const std::string& t) {
+        std::vector<Sec> v(1); size_t i = 0;
+        if (t.size() >= 3 && (unsigned char)t[0] == 0xEF && (unsigned char)t[1] == 0xBB && (unsigned char)t[2] == 0xBF) i = 3;
+        while (i <= t.size()) {
+            size_t e = t.find('\n', i); if (e == std::string::npos) e = t.size();
+            std::string line = t.substr(i, e - i); if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::string tl = trim(line);
+            if (tl.size() > 2 && tl[0] == '[' && tl.find(']') != std::string::npos) v.push_back({tl.substr(1, tl.find(']') - 1), {}});
+            else v.back().lines.push_back(line);
+            i = e + 1;
+        }
+        return v;
+    };
+    auto keyIdx = [&](const Sec& s, const char* key) {
+        for (size_t i = 0; i < s.lines.size(); i++) { size_t eq = s.lines[i].find('='); if (eq != std::string::npos && sa::Lower(trim(s.lines[i].substr(0, eq))) == key) return (int)i; }
+        return -1;
+    };
+    auto val = [&](const Sec& s, const char* key) { int i = keyIdx(s, key); return i < 0 ? std::string() : trim(s.lines[i].substr(s.lines[i].find('=') + 1)); };
+    auto num = [&](const Sec& s, const char* key, double& out) { std::string v = val(s, key); if (v.empty() || v.find_first_not_of("0123456789.") != std::string::npos) return false; out = atof(v.c_str()); return true; };
+    auto setv = [&](Sec& s, const char* key, const std::string& v) { int i = keyIdx(s, key); if (i >= 0) s.lines[i] = s.lines[i].substr(0, s.lines[i].find('=') + 1) + v; };
+    std::vector<Sec> C = parse(cur), B = parse(bak);
+    bool shape = false;
+    for (auto& s : C) if (!s.name.empty() && keyIdx(s, "achieved") >= 0) shape = true;
+    for (auto& s : B) if (!s.name.empty() && keyIdx(s, "achieved") >= 0) shape = true;
+    if (!shape) return false;
+    bool changed = false;
+    for (auto& b : B) {
+        if (b.name.empty() || keyIdx(b, "achieved") < 0) continue;
+        Sec* c = nullptr; for (auto& x : C) if (sa::Lower(x.name) == sa::Lower(b.name)) { c = &x; break; }
+        bool be = sa::Truthy(val(b, "achieved"));
+        if (!c) {
+            if (!C.back().lines.empty() && !trim(C.back().lines.back()).empty()) C.back().lines.push_back("");
+            C.push_back(b); changed = true; if (be) added++; continue;
+        }
+        bool ce = keyIdx(*c, "achieved") >= 0 && sa::Truthy(val(*c, "achieved"));
+        double bv, cv;
+        if (be && !ce) { std::string keepP = (num(*c, "curprogress", cv) && num(b, "curprogress", bv) && cv > bv) ? val(*c, "curprogress") : std::string();
+                         c->lines = b.lines; if (!keepP.empty()) setv(*c, "curprogress", keepP); added++; changed = true; continue; }
+        if (be && ce && num(b, "unlocktime", bv) && num(*c, "unlocktime", cv) && bv > 0 && (cv <= 0 || bv < cv)) { setv(*c, "unlocktime", val(b, "unlocktime")); changed = true; }
+        if (num(b, "curprogress", bv) && num(*c, "curprogress", cv) && bv > cv) { setv(*c, "curprogress", val(b, "curprogress")); changed = true; }
+    }
+    if (!changed) return true;
+    std::string eol = cur.find("\r\n") != std::string::npos ? "\r\n" : "\n", out;
+    if (cur.size() >= 3 && (unsigned char)cur[0] == 0xEF && (unsigned char)cur[1] == 0xBB) out = "\xEF\xBB\xBF";
+    for (size_t i = 0; i < C.size(); i++) {
+        if (i) out += "[" + C[i].name + "]" + eol;
+        for (auto& l : C[i].lines) out += l + eol;
+    }
+    while (out.size() > eol.size() && out.compare(out.size() - 2 * eol.size(), 2 * eol.size(), eol + eol) == 0) out.resize(out.size() - eol.size());
+    cur = out;
+    return true;
+}
+static void SetFileTimeUnix(const fs::path& p, int64_t t);
+struct AchPutBack { int added = 0; int stats = 0; bool wrote = false; int notMerged = 0; };
+// Put a backup's achievement record back at `to`, by mode (0 add, 1 replace, 2 leave alone)
+static AchPutBack PutBackAchRecord(const fs::path& to, const std::string& bak, int64_t bakTime, int mode) {
+    AchPutBack r; std::error_code ec;
+    if (mode == 2 || to.empty()) return r;
+    std::string cur;
+    bool haveCur = fs::is_regular_file(to, ec) && ReadWholeShared(to, cur, 64ull << 20) && !cur.empty();
+    std::string fname = W2U(to.filename().wstring());
+    if (mode == 1 || !haveCur) {                     // replace - or there's nothing here to lose
+        if (haveCur && cur == bak) return r;
+        fs::create_directories(to.parent_path(), ec);
+        if (WriteFileAtomic(to, bak)) { SetFileTimeUnix(to, bakTime); r.wrote = true;
+            std::map<std::string, sa::Rec> m; if (sa::ParseRecord(bak, m, fname)) for (auto& [k, v] : m) if (v.unlocked) r.added++; }
+        return r;
+    }
+    std::string merged = cur; int added = 0;
+    bool ok = MergeRecordJson(merged, bak, added);
+    if (!ok) { added = 0; merged = cur; ok = MergeRecordIni(merged, bak, added); }
+    if (ok) {
+        if (merged != cur && WriteFileAtomic(to, merged)) { r.wrote = true; r.added = added; }
+        return r;
+    }
+    // a format ANTI OCD can't write into: keep this PC's, and say what the backup has that it doesn't
+    std::map<std::string, sa::Rec> mc, mb;
+    sa::ParseRecord(cur, mc, fname); sa::ParseRecord(bak, mb, fname);
+    std::set<std::string> have; for (auto& [k, v] : mc) if (v.unlocked) have.insert(sa::Lower(k));
+    for (auto& [k, v] : mb) if (v.unlocked && !have.count(sa::Lower(k))) r.notMerged++;
+    return r;
+}
+// The stats files: add keeps the higher number (both counters and floats compare right as int32 when not negative)
+static int PutBackStats(const fs::path& dir, const std::vector<std::pair<std::string, std::string>>& files, int mode) {
+    int n = 0; std::error_code ec;
+    if (mode == 2 || dir.empty()) return 0;
+    for (auto& [rel, data] : files) {
+        if (rel.empty() || rel.find("..") != std::string::npos) continue;
+        fs::path out = dir / U2W(rel);
+        std::string cur;
+        bool have = fs::is_regular_file(out, ec) && ReadWholeShared(out, cur, 16ull << 20);
+        if (have && cur == data) continue;
+        if (have && mode == 0) {
+            if (cur.size() != 4 || data.size() != 4) continue;
+            int32_t a, b; memcpy(&a, cur.data(), 4); memcpy(&b, data.data(), 4);
+            if (a < 0 || b < 0 || b <= a) continue;
+        }
+        fs::create_directories(out.parent_path(), ec);
+        if (WriteFileAtomic(out, data)) n++;
+    }
+    return n;
+}
+
 // Zip the save folder (+ the emulator's achievement record) to dst. Written to dst.part, tested, then moved over dst -
 // a backup that fails never replaces a good one.
 static bool ZipSaveFolder(const fs::path& src, const fs::path& dst, const fs::path& ach, const std::string& achLabel, int& files, std::string& why, const std::string& reg = "") {
@@ -361,11 +515,25 @@ static bool ZipSaveFolder(const fs::path& src, const fs::path& dst, const fs::pa
             std::string dir = "Achievements (" + achLabel + ")/";
             std::string where = "This is the " + achLabel + " achievement record that was next to this save.\r\n"
                                 "It came from:\r\n" + W2U(ach.wstring()) + "\r\n\r\n"
-                                "To put it back, copy " + W2U(ach.filename().wstring()) + " into that folder.\r\n";
+                                "To put it back, copy " + W2U(ach.filename().wstring()) + " into that folder.\r\n"
+                                "A stats folder here (GSE / Goldberg) goes next to it, as stats.\r\n";
             time_t t = (time_t)FileWriteUnix(ach);
             if (mz_zip_writer_add_mem_ex_v2(&zip, (dir + W2U(ach.filename().wstring())).c_str(), text.data(), text.size(), nullptr, 0, MZ_BEST_COMPRESSION, 0, 0, &t, nullptr, 0, nullptr, 0)) files++;
             else { ok = false; why = "couldn't add the achievement record"; }
             if (ok) mz_zip_writer_add_mem(&zip, (dir + "Where this goes.txt").c_str(), where.data(), where.size(), MZ_BEST_COMPRESSION);
+        }
+        // GSE / Goldberg keep the stats that progress achievements count ("63 / 100 kills") in a stats folder next to it
+        fs::path sdir = AchStatsDirFor(ach);
+        if (ok && !sdir.empty()) for (auto it = fs::recursive_directory_iterator(sdir, fs::directory_options::skip_permission_denied, ec);
+             it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) break;
+            if (!it->is_regular_file(ec)) continue;
+            std::string rel = W2U(fs::relative(it->path(), sdir, ec).generic_wstring());
+            std::string data;
+            if (ec || rel.empty() || !ReadWholeShared(it->path(), data, 16ull << 20)) { ec.clear(); continue; }
+            time_t t = (time_t)FileWriteUnix(it->path());
+            std::string arc = "Achievements (" + achLabel + ")/stats/" + rel;
+            if (mz_zip_writer_add_mem_ex_v2(&zip, arc.c_str(), data.data(), data.size(), nullptr, 0, MZ_BEST_COMPRESSION, 0, 0, &t, nullptr, 0, nullptr, 0)) files++;
         }
     }
     if (ok) ok = mz_zip_writer_finalize_archive(&zip);
@@ -486,14 +654,14 @@ static void SetFileTimeUnix(const fs::path& p, int64_t t) {
 }
 // Puts a backup back into the save folder. First zips what's there now ("Before Restore - ..."), so nothing is lost.
 // Files that aren't in the backup are left alone.
-static void RestoreBackup(const Game& g, const fs::path& zipPath, bool safety, bool withAch, bool withReg = true) {
+static void RestoreBackup(const Game& g, const fs::path& zipPath, bool safety, int achMode, bool withReg = true) {
     if (g_restoreState == 1) return;
     fs::path dst;
     if (g.saveDir.empty() && g.saveReg.empty()) { PushToast("Set the save folder first", 2); return; }
     if (!g.saveDir.empty()) dst = fs::path(ExpandEnv(U2W(g.saveDir)));
     std::string reg = g.saveReg;
     std::string achLabel; fs::path achNow = AchRecordFileFor(g, achLabel);
-    std::string name = g.name;
+    std::string name = g.name, gid = g.id;
     fs::path safetyZip = BackupDir() / U2W("Before Restore - " + SanitizeFileName(g.name) + " (" + FmtDate(NowUnix(), "%Y-%m-%d %H-%M-%S") + ").zip");
     g_restoreState = 1;
     std::thread([=]() {
@@ -512,16 +680,21 @@ static void RestoreBackup(const Game& g, const fs::path& zipPath, bool safety, b
         std::string prefix = zi.root.empty() ? std::string() : zi.root + "/";
         if (!dst.empty()) fs::create_directories(dst, ec);
         int done = 0; bool ok = true; std::string achWhere; int achIdx = -1, regIdx = -1;
+        std::vector<std::pair<std::string, std::string>> statFiles;
         mz_uint n = mz_zip_reader_get_num_files(&a);
         for (mz_uint i = 0; i < n && ok; i++) {
             mz_zip_archive_file_stat st;
             if (!mz_zip_reader_file_stat(&a, i, &st)) continue;
             std::string nm = st.m_filename;
             if (IsAchEntry(nm)) {
-                if (nm.size() > 18 && nm.substr(nm.size() - 18) == "/Where this goes.txt") {
+                size_t sl = nm.find('/'); std::string rest = sl == std::string::npos ? std::string() : nm.substr(sl + 1);
+                if (rest == "Where this goes.txt") {
                     size_t sz = 0; char* p = (char*)mz_zip_reader_extract_to_heap(&a, i, &sz, 0);
                     if (p) { std::string t(p, sz); mz_free(p); size_t k = t.find("It came from:\r\n"); if (k != std::string::npos) { k += 15; achWhere = t.substr(k, t.find("\r\n", k) - k); } }
-                } else if (!st.m_is_directory) achIdx = (int)i;
+                } else if (rest.rfind("stats/", 0) == 0) {
+                    if (!st.m_is_directory && achMode != 2) { size_t sz = 0; void* p = mz_zip_reader_extract_to_heap(&a, i, &sz, 0);
+                        if (p) { statFiles.push_back({rest.substr(6), std::string((const char*)p, sz)}); mz_free(p); } }
+                } else if (!st.m_is_directory && !rest.empty() && rest.find('/') == std::string::npos) achIdx = (int)i;
                 continue;
             }
             if (IsRegEntry(nm)) { if (!st.m_is_directory) regIdx = (int)i; continue; }
@@ -538,14 +711,18 @@ static void RestoreBackup(const Game& g, const fs::path& zipPath, bool safety, b
             SetFileTimeUnix(out, (int64_t)st.m_time);
             done++;
         }
-        if (ok && withAch && achIdx >= 0) {
+        std::string achNote;
+        if (ok && achMode != 2 && achIdx >= 0) {
             fs::path to = !achNow.empty() ? achNow : (achWhere.empty() ? fs::path() : fs::path(U2W(achWhere)));
             mz_zip_archive_file_stat st; mz_zip_reader_file_stat(&a, achIdx, &st);
             size_t sz = 0; void* p = mz_zip_reader_extract_to_heap(&a, achIdx, &sz, 0);
             if (p && !to.empty()) {
-                std::string data((const char*)p, sz);
-                fs::create_directories(to.parent_path(), ec);
-                if (WriteFileAtomic(to, data)) { SetFileTimeUnix(to, (int64_t)st.m_time); done++; }
+                AchPutBack r = PutBackAchRecord(to, std::string((const char*)p, sz), (int64_t)st.m_time, achMode);
+                if (!statFiles.empty()) { fs::path sd = to.parent_path() / L"stats"; r.stats = PutBackStats(sd, statFiles, achMode); }
+                if (r.wrote || r.stats) { done++; std::lock_guard<std::mutex> lk(g_achQuietMx); g_achQuiet.insert(gid); }
+                if (achMode == 0 && r.added) achNote = Fmt(" - %d achievement%s from the backup added", r.added, r.added == 1 ? "" : "s");
+                else if (achMode == 1 && r.wrote) achNote = " - achievements replaced with the backup's";
+                if (r.notMerged) achNote = Fmt(" - the backup has %d achievement%s this PC's record doesn't, but ANTI OCD can't add into this kind of record, so it was kept as it is (pick \"Replace\" to take the backup's)", r.notMerged, r.notMerged == 1 ? "" : "s");
             }
             if (p) mz_free(p);
         }
@@ -555,8 +732,8 @@ static void RestoreBackup(const Game& g, const fs::path& zipPath, bool safety, b
         }
         mz_zip_reader_end(&a);
         if (!ok) return;
-        { std::lock_guard<std::mutex> lk(g_restoreMx); g_restoreMsg = Fmt("Restored %d file%s of %s", done, done == 1 ? "" : "s", name.c_str()); }
-        PushToast(Fmt("Restored %d file%s of %s from %s", done, done == 1 ? "" : "s", name.c_str(), W2U(zipPath.filename().wstring()).c_str()), 1);
+        { std::lock_guard<std::mutex> lk(g_restoreMx); g_restoreMsg = Fmt("Restored %d file%s of %s", done, done == 1 ? "" : "s", name.c_str()) + achNote; }
+        PushToast(Fmt("Restored %d file%s of %s from %s", done, done == 1 ? "" : "s", name.c_str(), W2U(zipPath.filename().wstring()).c_str()) + achNote, 1);
         g_restoreState = 2;
     }).detach();
 }
@@ -564,13 +741,14 @@ static void RestoreBackup(const Game& g, const fs::path& zipPath, bool safety, b
 static std::string g_restoreGameId; static bool g_openRestoreSaves = false;
 static void AskRestore(const Game& g) { g_restoreGameId = g.id; g_openRestoreSaves = true; }
 static void DrawRestoreSaves() {
-    if (g_openRestoreSaves) { ImGui::OpenPopup("Restore saves"); g_openRestoreSaves = false; }
+    static int achMode = 0;
+    if (g_openRestoreSaves) { ImGui::OpenPopup("Restore saves"); g_openRestoreSaves = false; achMode = S.achRestore; }
     BeginModalCentered(Sc(620));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Sc(22), Sc(20)));
     if (!ImGui::BeginPopupModal("Restore saves", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) { ImGui::PopStyleVar(); return; }
     ImGui::PopStyleVar();
     Game* g = FindGame(g_restoreGameId);
-    static int sel = 0; static bool safety = true, withAch = true, withReg = true;
+    static int sel = 0; static bool safety = true, withReg = true;
     static std::vector<BackupFile> list; static std::string listFor; static ULONGLONG listAt = 0;
     if (!g) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
     if (listFor != g->id || GetTickCount64() - listAt > 3000) { list = BackupsOf(*g); listFor = g->id; listAt = GetTickCount64(); if (sel >= (int)list.size()) sel = 0; }
@@ -590,7 +768,15 @@ static void DrawRestoreSaves() {
     if (!list.empty()) ImGui::EndChild();
     ImGui::Dummy(ImVec2(0, Sc(4)));
     ImGui::Checkbox("First back up the saves that are there now (recommended)", &safety);
-    ImGui::Checkbox("Also put back the achievement record, if the backup has one", &withAch);
+    static fs::path infoFor; static bool selHasAch = false;
+    if (!list.empty() && sel < (int)list.size() && list[sel].path != infoFor) { infoFor = list[sel].path; selHasAch = ReadZipInfo(infoFor).hasAch; }
+    if (!list.empty() && selHasAch) {
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Achievements in the backup:"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(Sc(330)); ImGui::Combo("##achmode", &achMode, kAchRestoreModes, 3);
+        HelpTip("Add: anything unlocked in either stays unlocked, so an older save never takes an achievement away.\n"
+                "Replace: the backup's record and stats go back exactly as they were.\n"
+                "The default is in Settings > Backups.");
+    }
     if (!g->saveReg.empty()) ImGui::Checkbox("Also put back the registry saves, if the backup has them", &withReg);
     ImGui::PushFont(F_Small);
     ImGui::TextDisabled("Files in the backup replace the ones with the same name. Files that aren't in the backup are left alone.");
@@ -602,7 +788,7 @@ static void DrawRestoreSaves() {
     ImGui::Dummy(ImVec2(0, Sc(6)));
     bool running = g->running;
     ImGui::BeginDisabled(list.empty() || st == 1 || running);
-    if (AccentButton(g_launchAfterRestore == g->id ? "Restore, then play" : "Restore")) RestoreBackup(*g, list[sel].path, safety, withAch, withReg);
+    if (AccentButton(g_launchAfterRestore == g->id ? "Restore, then play" : "Restore")) RestoreBackup(*g, list[sel].path, safety, achMode, withReg);
     ImGui::EndDisabled();
     if (running) { ImGui::SameLine(); ImGui::TextDisabled("Close the game first"); }
     ImGui::SameLine();
@@ -686,7 +872,7 @@ static void DrawConflict() {
     ImGui::Dummy(ImVec2(0, Sc(8)));
     if (AccentButton("Restore the backup, then play")) {
         g_launchAfterRestore = g->id; g_restoreGameId = g->id;
-        RestoreBackup(*g, g_conflictPath, true, true);
+        RestoreBackup(*g, g_conflictPath, true, S.achRestore);
         g_openRestoreSaves = true;           // shows progress, then plays
         ImGui::CloseCurrentPopup();
     }
@@ -852,7 +1038,7 @@ static void DrawBackBack(Game* g) {
     ImGui::BeginDisabled(running || g_restoreState == 1);
     if (AccentButton("Put the backup back")) {
         g_restoreGameId = g->id;
-        RestoreBackup(*g, g_conflictPath, true, true);
+        RestoreBackup(*g, g_conflictPath, true, S.achRestore);
         g_openRestoreSaves = true;              // shows how it went
         g_conflictId.clear(); ImGui::CloseCurrentPopup();
     }
