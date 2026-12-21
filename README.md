@@ -5,6 +5,10 @@
 <!-- Add a screenshot or two here, e.g.
 ![Library](docs/screenshots/library.png)
 ![Game page](docs/screenshots/game-page.png)
+
+
+<img width="1548" height="878" alt="Screenshot 2026-12-21 112026" src="https://github.com/user-attachments/assets/f94957eb-0297-4a9e-8897-eb20c7e420fe" />
+
 -->
 
 ANTI OCD is a single, portable `.exe` (no installer, no extra DLLs). Add your games once — Steam, Epic, GOG, emulators, anything with an `.exe` — and it quietly tracks every session, backs up your saves, shows your achievements and can record your gameplay.
