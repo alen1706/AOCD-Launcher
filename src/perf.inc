@@ -40,6 +40,7 @@ static std::atomic<bool> stopping{false};
 static TRACEHANDLE sessionH = 0, traceH = INVALID_PROCESSTRACE_HANDLE;
 static double qpcMs = 0;
 static std::string lastError;
+static std::atomic<uint64_t> evLost{0};            // events Windows couldn't deliver (buffers full) - diagnostics
 
 static void WINAPI OnEvent(PEVENT_RECORD r) {
     const GUID& p = r->EventHeader.ProviderId;
@@ -90,9 +91,14 @@ static std::vector<BYTE> Props() {
     p->Wnode.ClientContext = 1;                    // QueryPerformanceCounter timestamps
     p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     p->FlushTimer = 1;
-    p->BufferSize = 64;
+    p->BufferSize = 256;                           // KB - games present hundreds of times a second: no dropped events
+    p->MinimumBuffers = 32; p->MaximumBuffers = 128;
     p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
     return b;
+}
+static void QueryLost() {
+    auto b = Props(); auto* p = (EVENT_TRACE_PROPERTIES*)b.data();
+    if (ControlTraceW(0, kSession, p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) evLost = (uint64_t)p->EventsLost + p->RealTimeBuffersLost;
 }
 static void StopSession() {
     auto b = Props();
@@ -129,6 +135,7 @@ static void TraceThread() {
 static std::thread* tracer = nullptr;      // never destroyed at exit (a joinable std::thread would end the program)
 static void StartTracing() {
     if (state == 1 || tracer) return;
+    evLost = 0;
     if (!HavePermission()) { state = 2; return; }
     stopping = false;
     tracer = new std::thread(TraceThread);
@@ -153,6 +160,8 @@ typedef LONG (APIENTRY* KmtQueryFn)(const KmtQueryInfo*);
 static KmtQueryFn kmtQuery = nullptr;
 static D3DKMT_HANDLE_ kmtAdapter = 0;
 static std::string gpuName;
+static std::wstring gpuLuidTag;            // "luid_0x00000000_0x0000C3A8" - the GPU games run on, as Windows' counters name it
+static double gpuMemMB = 0;                // its own video memory
 static void OpenGpu() {
     static bool tried = false;
     if (tried) return;
@@ -164,10 +173,12 @@ static void OpenGpu() {
     for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
         DXGI_ADAPTER_DESC1 d; a->GetDesc1(&d);
         if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.DedicatedVideoMemory > bestMem) { bestMem = d.DedicatedVideoMemory; best = d.AdapterLuid; gpuName = W2U(d.Description); }
+        if (bestMem && best.LowPart == d.AdapterLuid.LowPart && best.HighPart == d.AdapterLuid.HighPart) gpuMemMB = bestMem / 1048576.0;
         a->Release();
     }
     f->Release();
     if (!bestMem) return;
+    wchar_t tag[64]; swprintf(tag, 64, L"luid_0x%08X_0x%08X", (unsigned)best.HighPart, (unsigned)best.LowPart); gpuLuidTag = tag;
     HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
     auto open = (KmtOpenFn)(void*)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
     kmtQuery = (KmtQueryFn)(void*)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
@@ -232,21 +243,26 @@ static std::mutex cmx;
 static std::vector<CounterJob> cjobs;
 static std::map<std::string, CounterOut> cout_;
 static float gpuTotal = -1, cpuTotal = -1;
+typedef LONG (WINAPI* PdhRemoveC)(HANDLE);
+// Every second: GPU usage and video memory of the games' own processes. Counters are added per process
+// ("GPU Engine(pid_1234_*)") instead of reading every process on the PC each second; the PC-wide GPU usage is read
+// every 3 seconds. Only the GPU games run on counts (not the processor's built-in graphics).
 static void CounterThread() {
     HMODULE pdh = LoadLibraryW(L"pdh.dll");
     if (!pdh) return;
     auto openQ = (PdhOpenQ)(void*)GetProcAddress(pdh, "PdhOpenQueryW");
     auto addC = (PdhAddC)(void*)GetProcAddress(pdh, "PdhAddEnglishCounterW");
+    auto removeC = (PdhRemoveC)(void*)GetProcAddress(pdh, "PdhRemoveCounter");
     auto collect = (PdhCollect)(void*)GetProcAddress(pdh, "PdhCollectQueryData");
     auto getArr = (PdhGetArr)(void*)GetProcAddress(pdh, "PdhGetFormattedCounterArrayW");
     auto getVal = (PdhGetVal)(void*)GetProcAddress(pdh, "PdhGetFormattedCounterValue");
-    if (!openQ || !addC || !collect || !getArr || !getVal) return;
-    HANDLE q = nullptr, cEng = nullptr, cMem = nullptr, cCpu = nullptr;
-    if (openQ(nullptr, 0, &q) != 0) return;
-    addC(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &cEng);
-    addC(q, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &cMem);
-    if (addC(q, L"\\Processor Information(_Total)\\% Processor Utility", 0, &cCpu) != 0) addC(q, L"\\Processor(_Total)\\% Processor Time", 0, &cCpu);
-    collect(q);
+    if (!openQ || !addC || !removeC || !collect || !getArr || !getVal) return;
+    OpenGpu();
+    HANDLE qAll = nullptr, qGame = nullptr, cEngAll = nullptr, cCpu = nullptr;
+    if (openQ(nullptr, 0, &qAll) != 0 || openQ(nullptr, 0, &qGame) != 0) return;
+    addC(qAll, L"\\GPU Engine(*)\\Utilization Percentage", 0, &cEngAll);
+    if (addC(qGame, L"\\Processor Information(_Total)\\% Processor Utility", 0, &cCpu) != 0) addC(qGame, L"\\Processor(_Total)\\% Processor Time", 0, &cCpu);
+    collect(qAll); collect(qGame);
     auto readArr = [&](HANDLE c, std::vector<BYTE>& buf, DWORD& count) -> PdhItem* {
         DWORD bytes = 0; count = 0;
         if (!c || (ULONG)getArr(c, 0x00000200, &bytes, &count, nullptr) != 0x800007D2 || !bytes) return nullptr;
@@ -254,46 +270,70 @@ static void CounterThread() {
         if (getArr(c, 0x00000200, &bytes, &count, buf.data()) != 0) return nullptr;
         return (PdhItem*)buf.data();
     };
-    for (;;) {
+    auto onGpu = [](const std::wstring& nm) { return gpuLuidTag.empty() || nm.find(gpuLuidTag) != std::wstring::npos; };
+    struct PidC { HANDLE eng = nullptr, mem = nullptr; };
+    std::map<DWORD, PidC> pc;
+    bool perPid = true; int emptyTicks = 0;
+    HANDLE cEngStar = nullptr, cMemStar = nullptr;           // fallback: every process (if per-process names don't work)
+    float total = -1;
+    for (unsigned tick = 0;; tick++) {
         Sleep(1000);
         std::vector<CounterJob> jobs; { std::lock_guard<std::mutex> lk(cmx); jobs = cjobs; }
-        if (jobs.empty()) continue;
-        if (collect(q) != 0) continue;
-        std::map<std::string, CounterOut> out;
-        std::vector<BYTE> b1, b2; DWORD n1 = 0, n2 = 0;
-        PdhItem* eng = readArr(cEng, b1, n1);
-        PdhItem* mem = readArr(cMem, b2, n2);
-        // total GPU: the busiest engine type summed over processes (like Task Manager)
-        std::map<std::wstring, double> byType;
-        for (DWORD i = 0; eng && i < n1; i++) {
-            std::wstring nm = eng[i].name ? eng[i].name : L"";
-            size_t k = nm.find(L"engtype_"); if (k == std::wstring::npos) continue;
-            byType[nm.substr(k)] += eng[i].v.val;
+        std::set<DWORD> want; for (auto& j : jobs) for (DWORD p : j.pids) want.insert(p);
+        for (auto it = pc.begin(); it != pc.end();) {
+            if (want.count(it->first)) { ++it; continue; }
+            if (it->second.eng) removeC(it->second.eng); if (it->second.mem) removeC(it->second.mem);
+            it = pc.erase(it);
         }
-        double tot = 0; for (auto& [k, v] : byType) tot = std::max(tot, v);
-        float total = eng ? (float)std::min(100.0, tot) : -1.0f;
+        if (jobs.empty()) continue;
+        if (perPid) for (DWORD p : want) if (!pc.count(p)) {
+            PidC c;
+            std::wstring e = L"\\GPU Engine(pid_" + std::to_wstring(p) + L"_*)\\Utilization Percentage";
+            std::wstring m = L"\\GPU Process Memory(pid_" + std::to_wstring(p) + L"_*)\\Dedicated Usage";
+            if (addC(qGame, e.c_str(), 0, &c.eng) != 0 || addC(qGame, m.c_str(), 0, &c.mem) != 0) { perPid = false; if (c.eng) removeC(c.eng); break; }
+            pc[p] = c;
+        }
+        if (!perPid && !cEngStar) {
+            for (auto& [pid, c] : pc) { if (c.eng) removeC(c.eng); if (c.mem) removeC(c.mem); }
+            pc.clear();
+            addC(qGame, L"\\GPU Engine(*)\\Utilization Percentage", 0, &cEngStar);
+            addC(qGame, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &cMemStar);
+            collect(qGame); continue;
+        }
+        if (collect(qGame) != 0) continue;
+        if (tick % 3 == 0 && collect(qAll) == 0) {           // the whole PC's GPU use: the busiest engine type (like Task Manager)
+            std::vector<BYTE> b; DWORD n = 0; PdhItem* eng = readArr(cEngAll, b, n);
+            std::map<std::wstring, double> byType;
+            for (DWORD i = 0; eng && i < n; i++) {
+                std::wstring nm = eng[i].name ? eng[i].name : L"";
+                size_t k = nm.find(L"engtype_"); if (k == std::wstring::npos || !onGpu(nm)) continue;
+                byType[nm.substr(k)] += eng[i].v.val;
+            }
+            double t = 0; for (auto& [k, v] : byType) t = std::max(t, v);
+            total = eng ? (float)std::min(100.0, t) : -1.0f;
+        }
+        // gather this second's instances (per process, or all of them)
+        std::vector<std::pair<std::wstring, double>> engI, memI;
+        std::vector<BYTE> b1, b2;
+        auto take = [&](HANDLE c, std::vector<std::pair<std::wstring, double>>& to, std::vector<BYTE>& buf) {
+            DWORD n = 0; PdhItem* it = readArr(c, buf, n);
+            for (DWORD i = 0; it && i < n; i++) if (it[i].name && onGpu(it[i].name)) to.push_back({it[i].name, it[i].v.val});
+        };
+        if (perPid) for (auto& [pid, c] : pc) { take(c.eng, engI, b1); take(c.mem, memI, b2); }
+        else { take(cEngStar, engI, b1); take(cMemStar, memI, b2); }
+        // a game running but no memory instance at all for a few seconds: per-process names didn't work here
+        if (perPid) { emptyTicks = memI.empty() ? emptyTicks + 1 : 0; if (emptyTicks >= 6) { perPid = false; emptyTicks = 0; } }
+        std::map<std::string, CounterOut> out;
         for (auto& j : jobs) {
             CounterOut o;
-            if (eng) {
-                std::map<std::wstring, double> mine;
-                for (DWORD i = 0; i < n1; i++) {
-                    std::wstring nm = eng[i].name ? eng[i].name : L"";
-                    for (DWORD pid : j.pids) if (nm.find(L"pid_" + std::to_wstring(pid) + L"_") != std::wstring::npos) {
-                        size_t k = nm.find(L"engtype_"); if (k != std::wstring::npos) mine[nm.substr(k)] += eng[i].v.val;
-                        break;
-                    }
-                }
-                double m = 0; for (auto& [k, v] : mine) m = std::max(m, v);
-                o.gpu = (float)std::min(100.0, m);
+            std::map<std::wstring, double> mine; double vr = 0; bool anyMem = false, anyEng = false;
+            for (auto& [nm, v] : engI) for (DWORD pid : j.pids) if (nm.find(L"pid_" + std::to_wstring(pid) + L"_") == 0) {
+                size_t k = nm.find(L"engtype_"); if (k != std::wstring::npos) { mine[nm.substr(k)] += v; anyEng = true; }
+                break;
             }
-            if (mem) {
-                double v = 0; bool any = false;
-                for (DWORD i = 0; i < n2; i++) {
-                    std::wstring nm = mem[i].name ? mem[i].name : L"";
-                    for (DWORD pid : j.pids) if (nm.find(L"pid_" + std::to_wstring(pid) + L"_") != std::wstring::npos) { v += mem[i].v.val; any = true; break; }
-                }
-                if (any) o.vramMB = (float)(v / 1048576.0);
-            }
+            for (auto& [nm, v] : memI) for (DWORD pid : j.pids) if (nm.find(L"pid_" + std::to_wstring(pid) + L"_") == 0) { vr += v; anyMem = true; break; }
+            if (anyEng) { double m = 0; for (auto& [k, v] : mine) m = std::max(m, v); o.gpu = (float)std::min(100.0, m); }
+            if (anyMem) o.vramMB = (float)(vr / 1048576.0);
             out[j.id] = o;
         }
         PdhVal cv{}; float cpu = -1;
@@ -316,7 +356,8 @@ struct Live {
     uint64_t frames = 0; double msSum = 0; float msMax = 0; int stutters = 0;
     std::vector<uint32_t> hist = std::vector<uint32_t>(3001, 0);   // 0.1 ms bins up to 300 ms
     double gpuSum = 0, tempSum = 0, clkSum = 0, pwrSum = 0, cpuSum = 0, cpuTotSum = 0; int gpuN = 0, tempN = 0, clkN = 0, pwrN = 0, cpuN = 0, cpuTotN = 0;
-    float tempMax = -1, ramPeak = -1, vramPeak = -1;
+    float tempMax = -1, ramPeak = -1, vramPeak = -1; double vramSum = 0; int vramN = 0;
+    bool inFront = true; DWORD framePid = 0; ULONGLONG bgMs = 0, lastTick = 0; int pauses = 0;
     std::vector<int> line;                     // average FPS per 10 s (-1: no frames in those 10 s)
     ULONGLONG lastFrameAt = 0;
     double lineMs = 0; int lineFrames = 0; ULONGLONG lineStart = 0;
@@ -349,7 +390,11 @@ static void TickPerf() {
     if (any) {
         noGameSince = 0;
         static ULONGLONG retryAt = 0;
-        if (state == 5 && now >= retryAt) { StopTracing(); restarts++; retryAt = now + 5000; }   // ended by itself: start again
+        if ((state == 5 || state == 3) && now >= retryAt) { StopTracing(); state = 0; restarts++; retryAt = now + 10000; }   // ended or failed: try again
+        static ULONGLONG permAt = 0;
+        if (state == 2 && now >= permAt) { permAt = now + 30000; if (HavePermission()) { StopTracing(); state = 0; } }  // allowed since?
+        static ULONGLONG lostAt = 0;
+        if (state == 1 && now >= lostAt) { lostAt = now + 10000; QueryLost(); }
         if (S.fpsTrack && state != 2 && state != 3 && state != 5) StartTracing();
     }
     else { if (!noGameSince) noGameSince = now; if (now - noGameSince > 15000 && tracer) StopTracing(); }
@@ -369,21 +414,39 @@ static void TickPerf() {
             std::lock_guard<std::mutex> lk(mx);
             for (DWORD p : L.pids) pids[p];          // watch them (keeps existing)
         }
-        // frames since last time
+        // frames since last time - from ONE process: the game's window in front (a launcher or helper drawing in
+        // the background, or the game itself while alt-tabbed at 10 FPS, would wreck the lows)
         std::vector<float> got;
         {
+            DWORD fg = 0; HWND fw = GetForegroundWindow(); if (fw) GetWindowThreadProcessId(fw, &fg);
+            L.inFront = std::find(L.pids.begin(), L.pids.end(), fg) != L.pids.end();
             std::lock_guard<std::mutex> lk(mx);
+            DWORD use = 0; size_t most = 0;
+            for (DWORD p : L.pids) {                                  // the busiest presenter of the game's processes
+                auto it = pids.find(p); if (it == pids.end()) continue;
+                if (it->second.ms.size() > most) { most = it->second.ms.size(); use = p; }
+            }
+            if (L.inFront) { auto it = pids.find(fg); if (it != pids.end() && !it->second.ms.empty()) use = fg; }
+            if (S.perfFgOnly && !L.inFront) use = 0;                  // in the background: not counted
             for (DWORD p : L.pids) {
                 auto it = pids.find(p); if (it == pids.end()) continue;
-                if (!it->second.ms.empty()) { got.insert(got.end(), it->second.ms.begin(), it->second.ms.end()); it->second.ms.clear(); }
-                if (it->second.src >= 0 && now - it->second.seen[it->second.src] < 3000) L.src = it->second.src;
+                if (p == use) { got.swap(it->second.ms); L.framePid = p; if (it->second.src >= 0 && now - it->second.seen[it->second.src] < 3000) L.src = it->second.src; }
+                it->second.ms.clear();
             }
         }
+        if (L.lastTick && !L.inFront) L.bgMs += now - L.lastTick;
+        L.lastTick = now;
         if (!got.empty()) L.lastFrameAt = now;
+        float median = 0;
+        if (L.recent.size() >= 30) {                                 // stutter = much slower than the frames just before it
+            std::vector<float> v(L.recent.end() - std::min<size_t>(L.recent.size(), 120), L.recent.end());
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); median = v[v.size() / 2];
+        }
         for (float ms : got) {
+            if (ms > 1000.0f) { L.pauses++; continue; }               // loading / paused / minimized - not a frame
             L.recent.push_back(ms); L.frames++; L.msSum += ms; L.msMax = std::max(L.msMax, ms);
             L.hist[std::min(3000, (int)(ms * 10))]++;
-            if (L.frames > 30 && ms > 25.0f && ms > 2.5 * (L.msSum / L.frames)) L.stutters++;
+            if (median > 0 && ms > 25.0f && ms > 2.5f * median) L.stutters++;
             L.lineMs += ms; L.lineFrames++;
         }
         double recentMs = 0; for (float m : L.recent) recentMs += m;
@@ -429,7 +492,7 @@ static void TickPerf() {
                 if (it != cout_.end()) {
                     L.gpu = it->second.gpu; L.vram = it->second.vramMB;
                     if (L.gpu >= 0) { L.gpuSum += L.gpu; L.gpuN++; }
-                    if (L.vram >= 0) L.vramPeak = std::max(L.vramPeak, L.vram);
+                    if (L.vram >= 0) { L.vramPeak = std::max(L.vramPeak, L.vram); L.vramSum += L.vram; L.vramN++; }
                 }
                 L.gpuTotal = gpuTotal; L.cpuTotal = cpuTotal;
                 if (cpuTotal >= 0) { L.cpuTotSum += cpuTotal; L.cpuTotN++; }
@@ -478,7 +541,8 @@ static void PerfSessionEnded(Game& g) {
     if (L.tempN) { p["gpuTemp"] = r1(L.tempSum / L.tempN); p["gpuTempMax"] = r1(L.tempMax); }
     if (L.clkN) p["gpuClock"] = std::lround(L.clkSum / L.clkN);
     if (L.pwrN) p["gpuPower"] = r1(L.pwrSum / L.pwrN);
-    if (L.vramPeak >= 0) p["vram"] = std::lround(L.vramPeak);
+    if (L.vramN) { p["vram"] = std::lround(L.vramSum / L.vramN); p["vramPeak"] = std::lround(L.vramPeak); p["vramOf"] = std::lround(perf::gpuMemMB); }
+    if (L.bgMs > 60000) p["bgSecs"] = (int64_t)(L.bgMs / 1000);
     if (L.cpuN) p["cpu"] = r1(L.cpuSum / L.cpuN);
     if (L.cpuTotN) p["cpuTotal"] = r1(L.cpuTotSum / L.cpuTotN);
     if (L.ramPeak >= 0) p["ram"] = std::lround(L.ramPeak);
@@ -617,7 +681,7 @@ static void PerfChart(const char* id, const std::vector<float>& v, float height,
             int sec = i * 10;
             std::string when = Fmt("%d:%02d", sec / 60, sec % 60);
             if (v[i] > 0) ImGui::SetTooltip("%s  -  %.0f FPS", when.c_str(), v[i]);
-            else ImGui::SetTooltip("%s  -  no frames measured\n(loading, paused or minimized - or ANTI OCD couldn't see the game's frames)", when.c_str());
+            else ImGui::SetTooltip("%s  -  no frames measured\n(game in the background, loading, paused or minimized - or ANTI OCD couldn't see the game's frames)", when.c_str());
         }
     }
 }
@@ -647,14 +711,15 @@ static void DrawPerformanceTab(Game& g) {
         int k = 0;
         auto tile = [&](const char* l, const std::string& v, const char* sub, ImU32 c = 0) { if (k % per) ImGui::SameLine(0, gap); StatTile(l, v, sub, w, c); k++; };
         bool fps = L.frames > 0 && GetTickCount64() - L.lastFrameAt < 3000;
-        tile("FPS", fps ? Fmt("%.0f", L.fps) : "-", fps ? SrcName(L.src) : (!S.fpsTrack ? "off" : L.frames ? "no frames right now" : "no frames yet"));
+        bool bg = S.perfFgOnly && !L.inFront;
+        tile("FPS", fps && !bg ? Fmt("%.0f", L.fps) : "-", bg ? "game in the background" : fps ? SrcName(L.src) : (!S.fpsTrack ? "off" : L.frames ? "no frames right now" : "no frames yet"));
         tile("1% LOW", fps && L.low1 > 0 ? Fmt("%.0f", L.low1) : "-", "last 20 s");
         tile("FRAME TIME", fps ? Fmt("%.1f ms", L.ftAvg) : "-", nullptr);
         tile("GPU", Num(L.gpu, "%.0f%%"), L.gpuTotal >= 0 ? Fmt("all apps %.0f%%", L.gpuTotal).c_str() : nullptr);
         tile("GPU TEMP", Num(L.gpuHw.temp, "%.0f °C"), L.gpuHw.fan > 0 ? Fmt("fan %.0f rpm", L.gpuHw.fan).c_str() : nullptr,
              L.gpuHw.temp >= 85 ? IM_COL32(240, 90, 70, 255) : 0);
         tile("GPU CLOCK", Num(L.gpuHw.clockMHz, "%.0f MHz"), L.gpuHw.power >= 0 ? Fmt("power %.0f%%", L.gpuHw.power).c_str() : nullptr);
-        tile("VIDEO MEMORY", L.vram >= 0 ? Fmt("%.1f GB", L.vram / 1024) : "-", nullptr);
+        tile("VIDEO MEMORY", L.vram >= 0 ? Fmt("%.1f GB", L.vram / 1024) : "-", gpuMemMB > 0 ? Fmt("allocated, of %.0f GB", gpuMemMB / 1024).c_str() : "allocated");
         tile("CPU", Num(L.cpu, "%.0f%%"), L.cpuTotal >= 0 ? Fmt("all apps %.0f%%", L.cpuTotal).c_str() : nullptr);
         if (per == 4) {}
         ImGui::PushFont(F_Small);
@@ -704,7 +769,7 @@ static void DrawPerformanceTab(Game& g) {
     if (selFor != g.id) { selFor = g.id; sel = 0; }
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
     if (ImGui::BeginTable("##perfsess", 12, tf, ImVec2(0, std::min(Sc(300), ImGui::GetFrameHeightWithSpacing() * (ss.size() + 1.6f))))) {
-        const char* cols[] = {"Date", "Length", "FPS", "1% low", "0.1% low", "Frame time", "Stutters", "GPU", "GPU °C", "VRAM", "CPU", "RAM"};
+        const char* cols[] = {"Date", "Length", "FPS", "1% low", "0.1% low", "Frame time", "Stutters", "GPU", "GPU °C", "VRAM avg", "CPU", "RAM"};
         const float wts[] = {2.2f, 1.1f, 0.7f, 0.8f, 0.9f, 1.1f, 0.9f, 0.7f, 1.0f, 0.9f, 0.7f, 0.9f};
         for (int c = 0; c < 12; c++) ImGui::TableSetupColumn(cols[c], 0, wts[c]);
         ImGui::TableSetupScrollFreeze(1, 1);
@@ -743,6 +808,8 @@ static void DrawPerformanceTab(Game& g) {
         if (p.contains("gpuClock")) extra += Fmt("GPU clock %d MHz   ", p["gpuClock"].get<int>());
         if (p.contains("gpuPower")) extra += Fmt("GPU power %.0f%%   ", p["gpuPower"].get<double>());
         if (p.contains("ftMax")) extra += Fmt("Worst frame %.0f ms   ", p["ftMax"].get<double>());
+        if (p.contains("vramPeak")) extra += Fmt("VRAM peak %.1f GB%s   ", p["vramPeak"].get<double>() / 1024, p.contains("vramOf") ? Fmt(" of %.0f", p["vramOf"].get<double>() / 1024).c_str() : "");
+        if (p.contains("bgSecs")) extra += Fmt("In the background %s (not counted)   ", FmtDuration(p["bgSecs"].get<int64_t>()).c_str());
         if (p.contains("cpuTotal")) extra += Fmt("CPU (all apps) %.0f%%", p["cpuTotal"].get<double>());
         if (!extra.empty()) ImGui::TextDisabled("%s", extra.c_str());
         ImGui::PopFont();
@@ -752,6 +819,8 @@ static void DrawPerformanceTab(Game& g) {
         static const char* st[] = {"off", "running", "no permission", "failed", "", "restarting"};
         int s0 = state;
         ImGui::TextDisabled("Session: %s%s   restarts: %d", st[std::clamp(s0, 0, 5)], lastError.empty() || s0 == 1 ? "" : (" (" + lastError + ")").c_str(), restarts.load());
+        ImGui::TextDisabled("Events Windows dropped: %llu   Counting frames from process %lu%s", (unsigned long long)evLost.load(),
+                            it != live.end() ? (unsigned long)it->second.framePid : 0ul, it != live.end() && !it->second.inFront ? " (game in the background)" : "");
         ImGui::TextDisabled("Seen since start: DirectX %llu   DirectX 9 %llu   kernel 215: %llu  171: %llu  184: %llu",
                             (unsigned long long)evCount[SRC_DXGI].load(), (unsigned long long)evCount[SRC_D3D9].load(), (unsigned long long)evCount[SRC_K215].load(),
                             (unsigned long long)evCount[SRC_K171].load(), (unsigned long long)evCount[SRC_K184].load());
@@ -759,8 +828,11 @@ static void DrawPerformanceTab(Game& g) {
         ImGui::TreePop();
     }
     ImGui::PushFont(F_Small); ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("Stutters: frames that took over 25 ms and 2.5x longer than average. CPU temperature isn't shown - Windows "
-                       "doesn't give it to programs without installing a driver (HWiNFO does that).");
+    ImGui::TextWrapped("Stutters: frames over 25 ms that took 2.5x longer than the frames just before them. Loading screens, pauses "
+                       "(over 1 s) and time with the game in the background aren't counted. Video memory is what the game has allocated "
+                       "(like Task Manager shows) - games reserve more when your card has room, so it's not what they need. "
+                       "VRAM in sessions from before this version is the peak. CPU temperature isn't shown - Windows doesn't give it "
+                       "to programs without installing a driver (HWiNFO does that).");
     ImGui::PopStyleColor(); ImGui::PopFont();
     ImGui::EndChild();
 }

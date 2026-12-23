@@ -721,6 +721,12 @@ bool ImGui::ButtonBehavior(const ImRect& bb, ImGuiID id, bool* out_hovered, bool
     return pressed;
 }
 
+// ANTI OCD: lets the app draw buttons of its own (game designs). Not set = ImGui's usual button.
+// The label hook may change what a button says (e.g. CAPITALS) and add width; the frame hook draws the
+// button and returns 0 (draw the usual one), 1 (frame drawn, draw the usual text) or 2 (frame and text drawn).
+int (*GImButtonFrameHook)(ImDrawList*, ImVec2, ImVec2, ImU32, bool, bool, float, const char*, ImVec2) = NULL;
+int (*GImButtonLabelHook)(const char*, char*, int, float*) = NULL;
+
 bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags flags)
 {
     ImGuiWindow* window = GetCurrentWindow();
@@ -730,7 +736,10 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
     const ImGuiID id = window->GetID(label);
-    const ImVec2 label_size = CalcTextSize(label, NULL, true);
+    char shown_buf[512]; const char* shown = label; float extra_w = 0.0f;
+    if (GImButtonLabelHook && GImButtonLabelHook(label, shown_buf, (int)sizeof(shown_buf), &extra_w)) shown = shown_buf;
+    ImVec2 label_size = CalcTextSize(shown, NULL, true);
+    label_size.x += extra_w;
 
     ImVec2 pos = window->DC.CursorPos;
     if ((flags & ImGuiButtonFlags_AlignTextBaseLine) && style.FramePadding.y < window->DC.CurrLineTextBaseOffset) // Try to vertically align buttons that are smaller/have no padding so that text baseline matches (bit hacky, since it shouldn't be a flag)
@@ -748,11 +757,14 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     // Render
     const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
     RenderNavCursor(bb, id);
-    RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
+    int drawn = GImButtonFrameHook ? GImButtonFrameHook(window->DrawList, bb.Min, bb.Max, col, hovered, held, style.FrameRounding, shown, label_size) : 0;
+    if (drawn == 0)
+        RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
 
     if (g.LogEnabled)
         LogSetNextTextDecoration("[", "]");
-    RenderTextClipped(bb.Min + style.FramePadding, bb.Max - style.FramePadding, label, NULL, &label_size, style.ButtonTextAlign, &bb);
+    if (drawn < 2)
+        RenderTextClipped(bb.Min + style.FramePadding, bb.Max - style.FramePadding, shown, NULL, &label_size, style.ButtonTextAlign, &bb);
 
     // Automatically close popups
     //if (pressed && !(flags & ImGuiButtonFlags_DontClosePopups) && (window->Flags & ImGuiWindowFlags_Popup))

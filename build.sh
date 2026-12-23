@@ -17,8 +17,9 @@ for f in $IMGUI/imgui.cpp $IMGUI/imgui_draw.cpp $IMGUI/imgui_tables.cpp $IMGUI/i
          $IMGUI/backends/imgui_impl_win32.cpp $IMGUI/backends/imgui_impl_dx11.cpp $IMGUI/misc/cpp/imgui_stdlib.cpp; do
   o=build/obj/$(basename $f .cpp).o; [ -f $o ] || $CXX $FLAGS -std=c++17 $INC -c $f -o $o
 done
+command -v python3 >/dev/null && python3 tools/gen_settings_index.py || echo "python3 not found - using the settings index as it is"
 $WINDRES res/app.rc -O coff -o build/obj/app_res.o
 $CXX $FLAGS -std=c++17 -Wall -Wno-unused-function $INC -c src/main.cpp -o build/obj/main.o
 $CXX -o "build/ANTI OCD.exe" build/obj/*.o -mwindows -municode -static -static-libgcc -static-libstdc++ -s -Wl,-Map=build/aocd.map \
-  -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lole32 -luuid -lshell32 -lcomdlg32 -lversion -lgdi32 -luser32 -limm32 -ladvapi32 -lwinhttp -lbcrypt -lcrypt32 -lwindowscodecs -lmfplat -lmfreadwrite -lmfuuid -lmmdevapi -lksuser -lwinmm -lgdiplus -loleaut32 -lpropsys -lshlwapi -lpsapi -lnetapi32
+  -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lole32 -luuid -lshell32 -lcomdlg32 -lversion -lgdi32 -luser32 -limm32 -ladvapi32 -lwinhttp -lbcrypt -lcrypt32 -lwindowscodecs -lmfplat -lmfreadwrite -lmfuuid -lmmdevapi -lksuser -lwinmm -lgdiplus -loleaut32 -lpropsys -lshlwapi -lpsapi -lnetapi32 -lws2_32 -lsecur32
 ls -la "build/ANTI OCD.exe"

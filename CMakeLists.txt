@@ -21,7 +21,7 @@ target_compile_definitions(ANTI_OCD PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00
     IMGUI_DISABLE_OBSOLETE_FUNCTIONS NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(ANTI_OCD PRIVATE d3d11 d3dcompiler dxgi dwmapi ole32 uuid shell32 comdlg32 version
     gdi32 user32 imm32 advapi32 winhttp bcrypt crypt32 windowscodecs
-    mfplat mfreadwrite mfuuid mmdevapi ksuser winmm gdiplus oleaut32 propsys shlwapi psapi netapi32)
+    mfplat mfreadwrite mfuuid mmdevapi ksuser winmm gdiplus oleaut32 propsys shlwapi psapi netapi32 ws2_32 secur32)
 
 if(MSVC)
     # main.cpp is UTF-8; wWinMain entry; static runtime so the exe runs anywhere

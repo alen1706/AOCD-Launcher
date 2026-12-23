@@ -23,6 +23,8 @@
 #define _UNICODE
 #endif
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -57,6 +59,9 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include <cwctype>
+#include <functional>
+#include <ntsecapi.h>
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include "misc/cpp/imgui_stdlib.h"
@@ -251,7 +256,8 @@ struct Game {
     int64_t totalSeconds = 0, lastPlayed = 0, added = 0;
     bool favorite = false;
     int64_t removedAt = 0;          // set while the game sits in "Removed games"
-    int64_t archivedAt = 0;         // set while the game is archived (beaten / deleted, kept for its history)
+    int64_t archivedAt = 0;         // set while the game is archived (deleted / not installed, kept for its history)
+    int64_t beatenAt = 0;           // set when you've beaten it: a BEATEN mark on the game (it stays where it is)
     int lastPart = 0;               // highest "Part N" handed out - numbering never goes back, even if Drive can't be read
     std::map<std::string, int64_t> videoDates;   // video file name (lower case) -> when it was recorded
     std::string product;            // the exe's built-in product name - to recognise the game after a reinstall
@@ -312,6 +318,8 @@ struct Game {
     bool genresQueued = false;
     std::string customCover, customBanner;   // your own pictures (file names in the art folder) - win over IGDB art
     float coverAccent[3] = {0, 0, 0}; bool hasCoverAccent = false;   // strongest colour of the cover (runtime)
+    float thPal[6][3] = {}; bool hasThPal = false;    // game theme from its art: accent, bg, panel, panel2, text, dim (runtime)
+    int   themeMode = -1;                              // game theme: -1 automatic, 0 off, 1..6 a button style of your choice
     ID3D11ShaderResourceView* coverTex = nullptr; ID3D11ShaderResourceView* bannerTex = nullptr;
     int coverW = 0, coverH = 0, bannerW = 0, bannerH = 0; bool artTried = false; bool metaQueued = false;
     bool notesDirty = false;
@@ -329,6 +337,19 @@ struct Settings {
     float uiScale    = 1.0f;
     float rounding   = 10.0f;
     bool  compactList     = false;
+    bool  gameThemes      = true;    // (beta) a game's page takes on its colours, from its art
+    bool  gameThemeShapes = true;    // ...and button shapes to match its kind of game
+    bool  setExplain      = false;   // Settings: show the long explanations (else on hover)
+    bool  showBeaten      = true;    // the list and covers include beaten games
+    bool  showArchived    = true;    // ... and archived ones (one list)
+    bool  idleSaver       = true;    // redraw less while nobody touches the window
+    bool  markIcons       = true;    // in the list: BEATEN / ARCHIVED as a small tick / bin icon instead of the word
+    bool  slimList        = true;    // thin rows like Steam's left list: small icon, the name, the marks
+    bool  oneList         = true;    // Library + Archived in one list; archived games get an ARCHIVED mark
+    bool  steamList       = true;    // the game list sorted A-Z like Steam (no pinning)
+    bool  steamGroups     = true;    // ... in foldable groups: FAVORITES, your categories, UNCATEGORIZED
+    std::vector<std::string> foldedGroups;
+    bool  statusCats      = true;    // Playing / Beaten / Archived as categories from the marks, and ALL GAMES at the bottom
     bool  showIcons       = true;
     bool  closeToTray     = true;
     bool  startWithWindows = false;
@@ -396,6 +417,7 @@ struct Settings {
     std::string scriptBeforeAll, scriptAfterAll;   // for every game
     bool  perfTrack = true;          // Performance tab: measure while you play
     bool  fpsTrack = true;           // ... including FPS / frame times (Windows' frame events)
+    bool  perfFgOnly = true;         // ... only while the game's window is in front
     bool  sessionSummary = true;     // a popup with the session's numbers when you stop playing
     bool  fpsOverlay = false;        // small FPS readout in a corner while playing
     int   fpsOverlayCorner = 1;      // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
@@ -420,6 +442,18 @@ struct Settings {
     bool  renameRecordings = true; // "<Game> - Part <N>"
     bool  cloudMove = false;      // move finished recordings into a cloud-synced folder (Google Drive)
     std::string cloudDir;         // empty = auto-detect <Drive>:\My Drive\ANTI OCD
+    bool  cloudUpload = false;    // upload straight to Drive (Drive API) instead of moving into Drive for desktop's folder
+    std::string gdClientId, gdSecret, gdRefresh, gdEmail;   // your Google Cloud "Desktop app" client + the sign-in (secret/sign-in saved encrypted)
+    std::string gdFolder = "ANTI OCD Recordings";            // the folder in My Drive
+    int   gdAfter = 0;            // after a checked upload, the video on this PC: 0 Recycle Bin, 1 deleted
+    bool  gdFull = true;          // use your existing Drive folder (asks Google for access to the whole Drive, not just ANTI OCD's own files)
+    std::string gdFolderFull;     // that folder (empty = the one Drive for desktop used: My Drive\ANTI OCD)
+    bool  gdSignedFull = false;   // the saved sign-in has whole-Drive access
+    bool  gdPauseInGame = true;   // uploads wait while a game runs
+    bool  cloudResume = true;     // moving / uploading that was cut off by closing ANTI OCD goes on at the next start
+    json  cloudPending = json::array();   // the videos that were on their way when ANTI OCD closed
+    int64_t lastLogon = 0;        // the Windows sign-in ANTI OCD last ran in (to notice when Windows didn't start it)
+    bool  startLnk = false;       // also in the Startup folder, because Windows skipped the usual entry
     int   mergeGapSec = 120;      // a game that closes and reopens within this many seconds stays one session
     bool  backupTimestamp  = false;
     std::string backupDir;
@@ -497,7 +531,11 @@ static std::vector<Game>        G;
 static std::vector<Game>        R;      // removed games (restorable, keeps playtime)
 static std::string              g_selectedId;
 static std::string              g_search;
-static bool                     g_viewArchived = false;   // sidebar shows the Archived games instead of the library
+static int                      g_view = 0;               // sidebar shows: 0 Library, 2 Archived
+static int ViewOf(const Game& g) { return g.archivedAt ? 2 : 0; }
+static bool InView(const Game& g) { return S.oneList || ViewOf(g) == g_view; }
+// Leave beaten / archived games out of the list (the marks stay, nothing is a category)
+static bool MarkHidden(const Game& g) { return (!S.showBeaten && g.beatenAt) || (!S.showArchived && S.oneList && g.archivedAt); }
 static float                    g_dpiScale = 1.0f;
 static bool                     g_fontsDirty = true;
 static bool                     g_styleDirty = true;
@@ -517,6 +555,10 @@ static float g_legacyCols[18] = {};
 static bool  g_accentOverridden = false;   // S.accent currently holds a game's cover colour
 static float g_userAccent[3] = {};
 static const float* UserAccent() { return g_accentOverridden ? g_userAccent : S.accent; }
+static bool  g_colsOverridden = false;     // S.bg/panel/panel2/text/dim currently hold a game theme's
+static float g_userCols[5][3] = {};
+static float* ColPtr(int i) { return i == 0 ? S.bg : i == 1 ? S.panel : i == 2 ? S.panel2 : i == 3 ? S.text : S.dim; }
+static const float* UserCol(int i) { return g_colsOverridden ? g_userCols[i] : ColPtr(i); }
 static bool Ink() { return S.uiStyle == 0; }
 
 // toasts
@@ -568,6 +610,7 @@ static json GameToJson(const Game& g) {
     };
     if (g.removedAt) e["removedAt"] = g.removedAt;
     if (g.archivedAt) e["archivedAt"] = g.archivedAt;
+    if (g.beatenAt) e["beatenAt"] = g.beatenAt;
     if (g.lastPart) e["lastPart"] = g.lastPart;
     if (!g.videoDates.empty()) e["videoDates"] = g.videoDates;
     if (!g.product.empty()) e["product"] = g.product;
@@ -584,6 +627,7 @@ static json GameToJson(const Game& g) {
     if (g.meta.is_object()) e["meta"] = g.meta;
     if (!g.shelves.empty()) e["shelves"] = g.shelves;
     if (!g.genres.empty()) e["genres"] = g.genres;
+    if (g.themeMode != -1) e["themeMode"] = g.themeMode;
     if (g.genresManual) e["genresManual"] = true;
     if (g.genresChecked) e["genresChecked"] = g.genresChecked;
     if (g.steamAppId) e["steamAppId"] = g.steamAppId;
@@ -622,6 +666,7 @@ static Game GameFromJson(const json& e) {
     g.favorite = e.value("favorite", false);
     g.removedAt = e.value("removedAt", (int64_t)0);
     g.archivedAt = e.value("archivedAt", (int64_t)0);
+    g.beatenAt = e.value("beatenAt", (int64_t)0);
     g.lastPart = e.value("lastPart", 0);
     g.product = e.value("product", std::string());
     g.noReinstallAsk = e.value("noReinstallAsk", false);
@@ -637,6 +682,7 @@ static Game GameFromJson(const json& e) {
     g.customCover = e.value("customCover", std::string());
     if (e.contains("genres") && e["genres"].is_array()) for (auto& x : e["genres"]) if (x.is_string()) g.genres.push_back(x.get<std::string>());
     g.genresManual = e.value("genresManual", false);
+    g.themeMode = e.value("themeMode", -1);
     g.genresChecked = e.value("genresChecked", (int64_t)0);
     g.steamAppId = e.value("steamAppId", 0);
     g.hltbSubmittedAt = e.value("hltbSubmittedAt", (int64_t)0);
@@ -773,16 +819,16 @@ static void SaveSettings() {
         {"autoAccent", S.autoAccent}, {"sidebarW", S.sidebarW}, {"sidebarRight", S.sidebarRight},
         {"showStat", json::array({S.showStat[0], S.showStat[1], S.showStat[2], S.showStat[3]})}, {"hiddenTabs", S.hiddenTabs},
         {"defaultTab", S.defaultTab}, {"notesLast", true}, {"bgMode", S.bgMode}, {"bgImage", S.bgImage}, {"bgDim", S.bgDim}, {"shelves", S.shelves},
-        {"legacyTheme", S.legacyTheme}, {"legacyRounding", S.legacyRounding}, {"legacyCols", std::vector<float>(g_legacyCols, g_legacyCols + 18)}, {"accent", Arr3(UserAccent())}, {"bg", Arr3(S.bg)}, {"panel", Arr3(S.panel)},
-        {"panel2", Arr3(S.panel2)}, {"text", Arr3(S.text)}, {"dim", Arr3(S.dim)},
-        {"uiScale", S.uiScale}, {"rounding", S.rounding}, {"compactList", S.compactList},
+        {"legacyTheme", S.legacyTheme}, {"legacyRounding", S.legacyRounding}, {"legacyCols", std::vector<float>(g_legacyCols, g_legacyCols + 18)}, {"accent", Arr3(UserAccent())}, {"bg", Arr3(UserCol(0))}, {"panel", Arr3(UserCol(1))},
+        {"panel2", Arr3(UserCol(2))}, {"text", Arr3(UserCol(3))}, {"dim", Arr3(UserCol(4))},
+        {"uiScale", S.uiScale}, {"rounding", S.rounding}, {"compactList", S.compactList}, {"slimList", S.slimList}, {"markIcons", S.markIcons}, {"idleSaver", S.idleSaver}, {"showBeaten", S.showBeaten}, {"setExplain", S.setExplain}, {"gameThemes", S.gameThemes}, {"gameThemeShapes", S.gameThemeShapes}, {"showArchived", S.showArchived}, {"oneList", S.oneList}, {"steamList", S.steamList}, {"steamGroups", S.steamGroups}, {"statusCats", S.statusCats}, {"foldedGroups", S.foldedGroups},
         {"showIcons", S.showIcons}, {"closeToTray", S.closeToTray}, {"startWithWindows", S.startWithWindows}, {"startShow", S.startShow},
         {"minimizeOnLaunch", S.minimizeOnLaunch}, {"backupTimestamp", S.backupTimestamp}, {"mergeGapSec", S.mergeGapSec}, {"recordReminder", S.recordReminder},
         {"obsEnabled", S.obsEnabled}, {"obsHost", S.obsHost}, {"obsPort", S.obsPort}, {"obsPasswordEnc", ProtectString(S.obsPassword)},
         {"obsAutoLaunch", S.obsAutoLaunch}, {"obsPath", S.obsPath}, {"cloudMove", S.cloudMove}, {"dataAutoBackup", S.dataAutoBackup}, {"dataBackupDir", S.dataBackupDir}, {"weeklySummary", S.weeklySummary}, {"archiveSaveReminder", S.archiveSaveReminder}, {"igdbClientId", S.igdbClientId}, {"igdbSecretEnc", ProtectString(S.igdbSecret)}, {"sgdbKeyEnc", ProtectString(S.sgdbKey)}, {"showCovers", S.showCovers}, {"metaTestBase", S.metaTestBase}, {"lastWeeklySummary", S.lastWeeklySummary}, {"lastDataBackup", S.lastDataBackup}, {"renameRecordings", S.renameRecordings}, {"obsGameAudio", S.obsGameAudio}, {"obsMuteOthers", S.obsMuteOthers}, {"achSound", S.achSound}, {"popupOn", S.popupOn}, {"popupCorner", S.popupCorner}, {"popupSecs", S.popupSecs}, {"popupStyle", S.popupStyle}, {"mascotImage", S.mascotImage}, {"mascotText", S.mascotText}, {"mascotSound", S.mascotSound}, {"mascotFlip", S.mascotFlip}, {"popupSteam", S.popupSteam},
         {"look", S.look}, {"lookStash", S.lookStash}, {"stAccent", Arr3(S.stAccent)}, {"stBg", Arr3(S.stBg)}, {"stPanel", Arr3(S.stPanel)}, {"stPanel2", Arr3(S.stPanel2)},
         {"stText", Arr3(S.stText)}, {"stDim", Arr3(S.stDim)}, {"stUiStyle", S.stUiStyle}, {"stFont", S.stFont}, {"stTheme", S.stTheme}, {"stRounding", S.stRounding},
-        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recPopups", S.recPopups}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"achRestore", S.achRestore}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"offerRestore", S.offerRestore}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir},
+        {"stAutoAccent", S.stAutoAccent}, {"consoleClock", S.consoleClock}, {"recBackend", S.recBackend}, {"recHeight", S.recHeight}, {"recFps", S.recFps}, {"recMbps", S.recMbps}, {"recGameAudio", S.recGameAudio}, {"recPopups", S.recPopups}, {"recMic", S.recMic}, {"recMicId", S.recMicId}, {"recGameVol", S.recGameVol}, {"recMicVol", S.recMicVol}, {"recCodec", S.recCodec}, {"recRc", S.recRc}, {"recV2", true}, {"recBadge", S.recBadge}, {"recBadgeCorner", S.recBadgeCorner}, {"recHotkey", S.recHotkey}, {"recHk", {S.recHkMods, S.recHkVk}}, {"pauseHotkey", S.pauseHotkey}, {"pauseHk", {S.pauseHkMods, S.pauseHkVk}}, {"shotHotkey", S.shotHotkey}, {"shotHk", {S.shotHkMods, S.shotHkVk}}, {"achShot", S.achShot}, {"shotFormat", S.shotFormat}, {"shotDir", S.shotDir}, {"achSoundFile", S.achSoundFile}, {"keepAwake", S.keepAwake}, {"autoBackupOnExit", S.autoBackupOnExit}, {"autoBackupMaxMB", S.autoBackupMaxMB}, {"backupVerify", S.backupVerify}, {"achRestore", S.achRestore}, {"backupKeep", S.backupKeep}, {"conflictCheck", S.conflictCheck}, {"offerRestore", S.offerRestore}, {"displayOn", S.displayOn}, {"scriptsOn", S.scriptsOn}, {"scriptBeforeAll", S.scriptBeforeAll}, {"scriptAfterAll", S.scriptAfterAll}, {"perfTrack", S.perfTrack}, {"fpsTrack", S.fpsTrack}, {"perfFgOnly", S.perfFgOnly}, {"sessionSummary", S.sessionSummary}, {"fpsOverlay", S.fpsOverlay}, {"fpsOverlayCorner", S.fpsOverlayCorner}, {"fpsOverlayDetail", S.fpsOverlayDetail}, {"controller", S.controller}, {"controllerFront", S.controllerFront}, {"emuShelves", S.emuShelves}, {"emus", EmusToJson()}, {"searchFilters", S.searchFilters}, {"searchPresets", S.searchPresets}, {"updateCheck", S.updateCheck}, {"updateRepo", S.updateRepo}, {"updateSkip", S.updateSkip}, {"autoRecordNew", S.autoRecordNew}, {"setupDone", S.setupDone}, {"recQuality", S.recQuality}, {"recSpeed", S.recSpeed}, {"recGop", S.recGop}, {"recAudioKbps", S.recAudioKbps}, {"cloudDir", S.cloudDir}, {"cloudUpload", S.cloudUpload}, {"gdClientId", S.gdClientId}, {"gdSecretEnc", ProtectString(S.gdSecret)}, {"gdRefreshEnc", ProtectString(S.gdRefresh)}, {"gdEmail", S.gdEmail}, {"gdFolder", S.gdFolder}, {"gdAfter", S.gdAfter}, {"gdFull", S.gdFull}, {"gdFolderFull", S.gdFolderFull}, {"gdSignedFull", S.gdSignedFull}, {"gdPauseInGame", S.gdPauseInGame}, {"cloudResume", S.cloudResume}, {"cloudPending", S.cloudPending}, {"lastLogon", S.lastLogon}, {"startLnk", S.startLnk},
         {"backupDir", S.backupDir}, {"sortMode", S.sortMode}, {"activityRange", S.activityRange},
         {"winX", S.winX}, {"winY", S.winY}, {"winW", S.winW}, {"winH", S.winH}, {"winMax", S.winMax},
         {"selected", g_selectedId}
@@ -834,7 +880,9 @@ static void LoadSettings() {
             if (j.contains("legacyCols") && j["legacyCols"].is_array() && j["legacyCols"].size() == 18)
                 for (int i = 0; i < 18; i++) g_legacyCols[i] = j["legacyCols"][i].get<float>();
         }
-        S.compactList = j.value("compactList", false);
+        S.compactList = j.value("compactList", false); S.slimList = j.value("slimList", true); S.markIcons = j.value("markIcons", true); S.idleSaver = j.value("idleSaver", true); S.showBeaten = j.value("showBeaten", true); S.setExplain = j.value("setExplain", false); S.gameThemes = j.value("gameThemes", true); S.gameThemeShapes = j.value("gameThemeShapes", true); S.showArchived = j.value("showArchived", true);
+        S.oneList = j.value("oneList", true); S.steamList = j.value("steamList", true); S.steamGroups = j.value("steamGroups", true); S.statusCats = j.value("statusCats", true);
+        if (j.contains("foldedGroups") && j["foldedGroups"].is_array()) { S.foldedGroups.clear(); for (auto& x : j["foldedGroups"]) if (x.is_string()) S.foldedGroups.push_back(x.get<std::string>()); }
         S.showIcons = j.value("showIcons", true);
         S.closeToTray = j.value("closeToTray", true);
         S.startWithWindows = j.value("startWithWindows", false); S.startShow = j.value("startShow", false);
@@ -897,7 +945,7 @@ static void LoadSettings() {
         S.displayOn = j.value("displayOn", true); S.scriptsOn = j.value("scriptsOn", true); S.perfTrack = j.value("perfTrack", true);
         S.scriptBeforeAll = j.value("scriptBeforeAll", std::string()); S.scriptAfterAll = j.value("scriptAfterAll", std::string());
         S.searchFilters = j.value("searchFilters", true);
-        S.fpsTrack = j.value("fpsTrack", true);
+        S.fpsTrack = j.value("fpsTrack", true); S.perfFgOnly = j.value("perfFgOnly", true);
         S.sessionSummary = j.value("sessionSummary", true); S.fpsOverlay = j.value("fpsOverlay", false);
         S.fpsOverlayCorner = std::clamp(j.value("fpsOverlayCorner", 1), 0, 3); S.fpsOverlayDetail = j.value("fpsOverlayDetail", true);
         S.controller = j.value("controller", true); S.controllerFront = j.value("controllerFront", false); S.emuShelves = j.value("emuShelves", true);
@@ -915,6 +963,13 @@ static void LoadSettings() {
         S.recGop = std::clamp(j.value("recGop", 2), 1, 10);
         S.recAudioKbps = std::clamp(j.value("recAudioKbps", 160), 96, 192);
         S.cloudDir = j.value("cloudDir", std::string());
+        S.cloudUpload = j.value("cloudUpload", false);
+        S.gdClientId = j.value("gdClientId", std::string()); S.gdSecret = UnprotectString(j.value("gdSecretEnc", std::string()));
+        S.gdRefresh = UnprotectString(j.value("gdRefreshEnc", std::string())); S.gdEmail = j.value("gdEmail", std::string());
+        S.gdFolder = j.value("gdFolder", std::string("ANTI OCD Recordings")); S.gdAfter = j.value("gdAfter", 0); S.gdFull = j.value("gdFull", true); S.gdFolderFull = j.value("gdFolderFull", std::string()); S.gdSignedFull = j.value("gdSignedFull", false);
+        S.gdPauseInGame = j.value("gdPauseInGame", true); S.cloudResume = j.value("cloudResume", true);
+        if (j.contains("cloudPending") && j["cloudPending"].is_array()) S.cloudPending = j["cloudPending"];
+        S.lastLogon = j.value("lastLogon", (int64_t)0); S.startLnk = j.value("startLnk", false);
         S.backupTimestamp = j.value("backupTimestamp", false);
         S.backupDir = j.value("backupDir", "");
         S.sortMode = std::clamp(j.value("sortMode", 1), 0, 5);
@@ -978,6 +1033,49 @@ static void StartupLog(const std::string& line) {
     if (lines.size() > 60) lines.erase(lines.begin(), lines.end() - 60);
     std::string out; for (auto& l : lines) out += l + "\n";
     WriteFileAtomic(f, out);
+}
+
+// The Startup folder is Windows' other way to start a program at sign-in. Used too when the usual entry was skipped.
+static bool SetStartupShortcut(bool on) {
+    PWSTR dir = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Startup, 0, nullptr, &dir))) return false;
+    fs::path lnk = fs::path(dir) / L"ANTI OCD.lnk"; CoTaskMemFree(dir);
+    std::error_code ec;
+    if (!on) { fs::remove(lnk, ec); return true; }
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl)))) return false;
+    sl->SetPath(ExePathW().c_str()); sl->SetArguments(L"--tray"); sl->SetWorkingDirectory(ExeDir().wstring().c_str());
+    IPersistFile* pf = nullptr;
+    bool ok = SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf))) && SUCCEEDED(pf->Save(lnk.c_str(), TRUE));
+    if (pf) pf->Release();
+    sl->Release();
+    return ok;
+}
+static int64_t WindowsSignInTime() {                       // when you signed in to Windows (unix), 0 = unknown
+    HANDLE tok = nullptr; int64_t t = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    TOKEN_STATISTICS ts{}; DWORD n = 0;
+    if (GetTokenInformation(tok, TokenStatistics, &ts, sizeof(ts), &n)) {
+        PSECURITY_LOGON_SESSION_DATA d = nullptr;
+        if (LsaGetLogonSessionData(&ts.AuthenticationId, &d) == 0 && d) { t = d->LogonTime.QuadPart / 10000000LL - 11644473600LL; LsaFreeReturnBuffer(d); }
+    }
+    CloseHandle(tok);
+    return t > 0 ? t : 0;
+}
+// Once per start: did Windows start ANTI OCD at this sign-in, or did you have to?
+static void CheckWindowsStartedUs(bool fromStartup) {
+    int64_t logon = WindowsSignInTime(), now = NowUnix();
+    bool newSignIn = logon && llabs(logon - S.lastLogon) > 60, known = S.lastLogon != 0;
+    if (newSignIn) S.lastLogon = logon;
+    if (S.startWithWindows && newSignIn && known && !fromStartup && now - logon > 120) {
+        StartupLog(Fmt("Windows did NOT start ANTI OCD at this sign-in (opened by hand %d min after)", (int)((now - logon) / 60)));
+        RepairStartWithWindows();
+        if (!S.startLnk && SetStartupShortcut(true)) {
+            S.startLnk = true; StartupLog("added to the Startup folder as well");
+            PushToast("Windows didn't start ANTI OCD when you signed in - it's now in the Startup folder too, a second way in", 0);
+        }
+    }
+    if (newSignIn) SaveSettings();
 }
 
 static fs::path BackupDir() {
@@ -1207,9 +1305,11 @@ static std::wstring CloudBase() {           // "" when nothing is configured or 
     return DetectGoogleDriveCached();
 }
 
+static std::wstring GdFolderPath();   // gdrive.inc
 // Cloud folder for one game: <base>\<name of the game's local recordings folder>
 static std::wstring CloudDirFor(const Game& g) {
     std::wstring base = CloudBase();
+    if (S.cloudUpload) base = L"gdrive:\\" + GdFolderPath();   // see gdrive.inc
     if (base.empty() || g.recordingsDir.empty()) return L"";
     fs::path local = fs::path(ExpandEnv(U2W(g.recordingsDir)));
     std::wstring leaf = local.filename().wstring();
@@ -1218,6 +1318,11 @@ static std::wstring CloudDirFor(const Game& g) {
     return (fs::path(base) / leaf).wstring();
 }
 
+static std::atomic<bool> g_gdNeedSignIn{false}, g_gdWantSignIn{false};   // gdrive.inc
+static bool g_gdResumeAfterSignIn = false; static std::string g_gdResumeGame;   // after the sign-in, upload these
+static bool IsGdPath(const std::wstring& p); static bool GdSignedIn(); static std::wstring GdFolderPath(); static void GdStartSignIn(); static void GdTick();
+struct CloudMove;
+static bool GdUploadMove(const CloudMove& m, std::string& err);
 struct CloudMove { std::wstring src, dstDir; std::string gameName; int waitSecs; bool quiet;
                    std::string gameId; std::wstring partBase; int lastPart = 0; int64_t date = 0; };   // partBase: give it the next "Part N" name in Drive
 static int PartNumberOf(const std::wstring& stem, const std::wstring& gameBase);
@@ -1231,6 +1336,20 @@ static bool                   g_cloudThreadUp = false;
 static std::atomic<bool>      g_localVidsDirty{true};    // recount the videos still on this PC   // exactly ONE mover: copies to Drive one after another
 static int                    g_cloudBusy = 0, g_cloudDone = 0, g_cloudFailed = 0;
 static std::string            g_cloudStatus;
+static std::wstring           g_cloudCurrent;            // the video being moved (under g_cloudMx)
+static std::atomic<int>       g_cloudPct{-1};            // the video on its way: 0-100 (-1 = none)
+static std::atomic<bool>      g_cloudCancel{false};      // "Stop" was pressed
+static std::atomic<bool>      g_gdPauseInGame{true}, g_gameRunning{false};
+struct CopyProg { std::string name; uint64_t t0; };
+static DWORD CALLBACK CloudCopyProgress(LARGE_INTEGER total, LARGE_INTEGER done, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID ctx) {
+    int pct = total.QuadPart ? (int)(done.QuadPart * 100 / total.QuadPart) : 100;
+    if (pct != g_cloudPct) {
+        g_cloudPct = pct;
+        std::lock_guard<std::mutex> lk(g_cloudMx);
+        g_cloudStatus = "Moving " + ((CopyProg*)ctx)->name + " - " + std::to_string(pct) + "%" + (g_cloudJobs.empty() ? "" : "  (" + std::to_string(g_cloudJobs.size()) + " more waiting)");
+    }
+    return g_cloudCancel ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
 
 static bool FileUnlocked(const std::wstring& p) {   // nobody (OBS) still has it open
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1246,6 +1365,7 @@ static bool DoCloudMove(const CloudMove& m, std::string& err) {
         if (i >= m.waitSecs * 2) { err = "file is still in use"; return false; }
         Sleep(500);
     }
+    if (IsGdPath(m.dstDir)) return GdUploadMove(m, err);   // "Upload straight to Google Drive"
     fs::create_directories(m.dstDir, ec);
     if (!fs::is_directory(m.dstDir, ec)) { err = "can't reach " + W2U(m.dstDir) + " (is Google Drive running?)"; return false; }
     fs::path src(m.src);
@@ -1267,9 +1387,11 @@ static bool DoCloudMove(const CloudMove& m, std::string& err) {
         dst = fs::path(m.dstDir) / (src.stem().wstring() + L" (" + std::to_wstring(n) + L")" + src.extension().wstring());
     // Copy to a temporary name first, so a half-copied file never looks like a finished video
     fs::path part = dst; part += L".part";
-    if (!CopyFileExW(src.c_str(), part.c_str(), nullptr, nullptr, nullptr, 0)) {
+    CopyProg cp{W2U(src.filename().wstring()), GetTickCount64()};
+    if (!CopyFileExW(src.c_str(), part.c_str(), CloudCopyProgress, &cp, nullptr, 0)) {
+        DWORD ce = GetLastError();
         DeleteFileW(part.c_str());
-        err = "copy failed (error " + std::to_string(GetLastError()) + ")"; return false;
+        err = g_cloudCancel ? "stopped" : "copy failed (error " + std::to_string(ce) + ")"; return false;
     }
     uint64_t a = srcSize, b = fs::file_size(part, ec);
     if (ec || a != b) { DeleteFileW(part.c_str()); err = "copy was incomplete"; return false; }
@@ -1285,22 +1407,39 @@ static void CloudWorker() {
             std::unique_lock<std::mutex> lk(g_cloudMx);
             g_cloudCv.wait(lk, [] { return !g_cloudJobs.empty(); });
             m = g_cloudJobs.front(); g_cloudJobs.pop_front();
-            g_cloudBusy = 1;
+            g_cloudCurrent = m.src;
+            g_cloudBusy = 1; g_cloudPct = 0;
             g_cloudStatus = "Moving " + W2U(fs::path(m.src).filename().wstring()) + "  (" + std::to_string(g_cloudJobs.size()) + " more waiting)";
         }
         std::string err;
         bool ok = DoCloudMove(m, err);
+        g_cloudPct = -1;
+        if (!ok && g_cloudCancel) {                       // "Stop": the rest stays on this PC, nothing is lost
+            { std::lock_guard<std::mutex> lk(g_cloudMx); g_cloudJobs.clear(); g_cloudBusy = 0; g_cloudCancel = false; g_cloudStatus = "Stopped - the videos left stay on this PC"; }
+            PushToast(IsGdPath(m.dstDir) ? "Upload stopped. Next time it goes on from where it was." : "Stopped. The videos left stay on this PC.", 0);
+            continue;
+        }
         {
             std::lock_guard<std::mutex> lk(g_cloudMx);
+            if (g_cloudCancel) { g_cloudJobs.clear(); g_cloudCancel = false; }
             g_cloudBusy = 0;
             if (ok) g_cloudDone++; else g_cloudFailed++;
             if (g_cloudJobs.empty())
-                g_cloudStatus = "Done - " + std::to_string(g_cloudDone) + " moved" + (g_cloudFailed ? ", " + std::to_string(g_cloudFailed) + " failed" : std::string());
+                g_cloudStatus = "Done - " + std::to_string(g_cloudDone) + (IsGdPath(m.dstDir) ? " uploaded" : " moved") + (g_cloudFailed ? ", " + std::to_string(g_cloudFailed) + " failed" : std::string());
         }
         std::string fn = W2U(fs::path(m.src).filename().wstring());
-        if (!ok) PushToast("Couldn't move " + fn + " to Google Drive yet: " + err + ". It stays on this PC and is tried again in a few minutes.", 2);
+        bool up = IsGdPath(m.dstDir);
+        if (!ok && up && g_gdNeedSignIn) {                // the Google sign-in ran out: stop here, sign in, then carry on
+            size_t left;
+            { std::lock_guard<std::mutex> lk(g_cloudMx); left = g_cloudJobs.size(); g_cloudJobs.clear(); g_cloudFailed--; g_cloudStatus = "Waiting for the Google sign-in"; }
+            (void)left;
+            g_gdWantSignIn = true;
+            continue;
+        }
+        if (!ok) PushToast((up ? "Couldn't upload " : "Couldn't move ") + fn + " to Google Drive: " + err +
+                           (up ? ". It stays on this PC - press the button again to retry." : ". It stays on this PC and is tried again in a few minutes."), 2);
         else if (!err.empty()) PushToast(fn + " is in Google Drive - " + err, 0);
-        else if (!m.quiet) PushToast(m.gameName + " recording moved to Google Drive", 1);
+        else if (!m.quiet) PushToast(m.gameName + (up ? " recording uploaded to Google Drive" : " recording moved to Google Drive"), 1);
     }
 }
 
@@ -1696,7 +1835,7 @@ static int PartNumberOf(const std::wstring& stem, const std::wstring& gameBase) 
 // report failure instead of pretending the folder is empty.
 static bool ListVideos(const std::wstring& dir, std::vector<fs::path>& out) {
     out.clear();
-    if (dir.empty()) return true;
+    if (dir.empty() || IsGdPath(dir)) return true;       // uploaded videos aren't a folder on this PC
     for (int attempt = 0; attempt < 5; attempt++) {
         std::error_code ec;
         std::vector<fs::path> v;
@@ -2328,6 +2467,7 @@ static void StopObsWorker(int maxWaitMs) {
 static std::atomic<bool> g_renumbering{false};
 static void StartResort(const std::string& gameId);
 static int64_t VideoDate(const fs::path& p, const std::map<std::string, int64_t>* known = nullptr);
+static std::set<std::wstring> g_moveOnly;      // not empty: only these videos (going on with a cut-off move)
 static int MoveExistingRecordings(bool cleanParts, const std::string& onlyGame = "", bool manual = false) {
     int n = 0;
     std::string recId; { std::lock_guard<std::mutex> lk(g_obsMx); recId = g_obsRecordingId; }
@@ -2368,6 +2508,7 @@ static int MoveExistingRecordings(bool cleanParts, const std::string& onlyGame =
             if (ec) break;
             if (it.depth() > 3) { it.disable_recursion_pending(); continue; }
             if (!it->is_regular_file(ec) || !IsMediaFile(it->path())) continue;
+            if (!g_moveOnly.empty() && !g_moveOnly.count(LowerW(it->path().wstring()))) continue;
             if (now - FileWriteUnix(it->path()) < (manual ? 20 : 90)) continue;   // still being written
             if (!FileUnlocked(it->path().wstring())) continue;          // OBS or a player has it open
             if (it->path().stem().wstring().find(L" - re-sorting ") != std::wstring::npos) continue;   // a cut-off rename: leave it
@@ -2408,6 +2549,7 @@ static std::wstring GoogleDriveExe() {
     return L"";
 }
 static bool DriveReady() {
+    if (S.cloudUpload) return GdSignedIn();
     if (!S.cloudDir.empty()) {
         std::error_code ec;
         fs::path p(ExpandEnv(U2W(S.cloudDir)));
@@ -2418,14 +2560,25 @@ static bool DriveReady() {
 static int CountLocalVideos(const std::string& onlyGame = "");
 static void MoveToDriveNow(const std::string& onlyGame) {
     int n = MoveExistingRecordings(true, onlyGame, true);
+    bool goingOn = !g_moveOnly.empty(); g_moveOnly.clear();
+    if (goingOn) {
+        if (n) PushToast("Going on with " + std::to_string(n) + " video" + (n == 1 ? "" : "s") + " that " + (n == 1 ? "was" : "were") + " on the way to Google Drive", 0);
+        g_localVidsDirty = true;
+        return;
+    }
     std::string who = onlyGame.empty() ? std::string() : (FindGame(onlyGame) ? " of " + FindGame(onlyGame)->name : std::string());
-    PushToast(n ? "Moving " + std::to_string(n) + " video" + (n == 1 ? "" : "s") + who + " to Google Drive, one at a time..."
+    PushToast(n ? (S.cloudUpload ? "Uploading " : "Moving ") + std::to_string(n) + " video" + (n == 1 ? "" : "s") + who + " to Google Drive, one at a time..."
                 : "Nothing to move" + who + " (videos still being recorded or saved, or open in another program, are skipped)", n ? 0 : 1);
     g_localVidsDirty = true;
 }
 static void StartMoveToDrive(const std::string& onlyGame) {
     if (!CloudIdle() || g_driveWaitUntil) { PushToast("Already moving videos to Google Drive", 0); return; }
     if (DriveReady()) { MoveToDriveNow(onlyGame); return; }
+    if (S.cloudUpload) {                                  // not signed in yet: sign in, then upload
+        g_gdResumeAfterSignIn = true; g_gdResumeGame = onlyGame;
+        GdStartSignIn();
+        return;
+    }
     std::wstring exe = GoogleDriveExe();
     if (exe.empty()) { PushToast("Google Drive for desktop isn't installed (or choose a Drive folder in Settings > Recording)", 2); return; }
     ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWMINNOACTIVE);
@@ -2435,7 +2588,39 @@ static void StartMoveToDrive(const std::string& onlyGame) {
     PushToast("Starting Google Drive - the videos move as soon as it's ready", 0);
 }
 static void TickCloudRecovery() {
+    GdTick();
+    if (g_gdWantSignIn.exchange(false)) {
+        PushToast("Google asks you to sign in again (for a personal Google Cloud app it does that every 7 days) - opening the sign-in page. "
+                  "The videos left wait on this PC and upload right after.", 0);
+        for (auto& x : S.cloudPending) if (x.is_string()) g_moveOnly.insert(LowerW(U2W(x.get<std::string>())));   // just those that were queued
+        g_gdResumeAfterSignIn = true; g_gdResumeGame = "";
+        GdStartSignIn();
+    }
     ULONGLONG now = GetTickCount64();
+    {   // remember what's on its way; what a shutdown cut off goes on a little after the next start
+        static bool first = true, tracking = false; static ULONGLONG startAt = 0;
+        if (first) {
+            first = false;
+            if (S.cloudResume && S.cloudMove && !S.cloudPending.empty()) startAt = now + 20000;
+        }
+        bool any = !CloudIdle();
+        if (startAt && any) startAt = 0;                  // you were quicker
+        if (startAt && now > startAt) {
+            startAt = 0;
+            if (DriveReady()) {
+                for (auto& x : S.cloudPending) if (x.is_string()) g_moveOnly.insert(LowerW(U2W(x.get<std::string>())));
+                MoveToDriveNow("");
+                any = !CloudIdle();
+            }
+            if (!any) { S.cloudPending = json::array(); SaveSettings(); }
+        }
+        static size_t lastN = 0;
+        if (any) {
+            json l = json::array();
+            { std::lock_guard<std::mutex> lk(g_cloudMx); if (!g_cloudCurrent.empty()) l.push_back(W2U(g_cloudCurrent)); for (auto& q : g_cloudJobs) l.push_back(W2U(q.src)); }
+            if (!l.empty() && (!tracking || l.size() != lastN)) { tracking = true; lastN = l.size(); S.cloudPending = l; SaveSettings(); }
+        } else if (tracking && !g_gdNeedSignIn) { tracking = false; lastN = 0; S.cloudPending = json::array(); SaveSettings(); }
+    }
     if (g_driveWaitUntil) {
         if (now < g_driveWaitNext) return;
         g_driveWaitNext = now + 2000;
@@ -2554,7 +2739,7 @@ static void ApplyReinstall(bool accept, bool never) {
         g->archivedAt = 0; g->exeMissing = false; g->reinstallAsked = false; g->exeCheckAt = 0;
         ReleaseIcon(*g);
         SaveLibrary();
-        g_viewArchived = false; g_selectedId = g->id;
+        g_view = ViewOf(*g); g_selectedId = g->id;
         PushToast(g->name + (wasArchived ? " is back in your library - tracking it from its new location" : " - tracking it from its new location"), 1);
         g_offerRestoreId = g->id;
     } else if (g && never) { g->noReinstallAsk = true; SaveLibrary(); }
@@ -2960,7 +3145,7 @@ static void RestoreGame(bool fromBin, const std::string& id, const std::string& 
         if (!g) return;
         g->exe = exe;
         g->archivedAt = 0;
-        g_viewArchived = false;
+        g_view = ViewOf(*g);
         ReleaseIcon(*g);
         name = g->name; secs = g->totalSeconds;
         g_selectedId = g->id;
@@ -2986,7 +3171,7 @@ static void ProcessAddQueue() {
     for (auto& g : G) {
         if (NormPath(g.exe) == full) {
             if (g.archivedAt) { SetArchived(g, false); return; }      // re-adding an archived game brings it back
-            g_viewArchived = false;
+            g_view = ViewOf(g);
             g_selectedId = g.id;
             PushToast(g.name + " is already in your library", 0);
             return;
@@ -3045,6 +3230,9 @@ static void ApplyTheme(int idx) {
     memcpy(S.text, t.text, sizeof(S.text));       memcpy(S.dim, t.dim, sizeof(S.dim));
     g_styleDirty = true;
 }
+
+#include "designs.inc"
+static bool g_buildDesignStyle = false;   // BuildStyle is making the game page's style
 
 static void BuildStyle() {
     ImGuiStyle st;
@@ -3122,8 +3310,111 @@ static void BuildStyle() {
         c[ImGuiCol_TableHeaderBg] = ImVec4(0, 0, 0, 0);
         c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, IsLight() ? 0.35f : 0.72f);
     }
+    if (g_design && g_buildDesignStyle) {                  // a game's design (the game page only): its own corners and lines
+        const Design& D = kDesigns[g_design];
+        st.FrameRounding = D.round; st.GrabRounding = D.round; st.TabRounding = D.round * 0.6f;
+        st.PopupRounding = D.round; st.ChildRounding = D.round; st.WindowRounding = D.round;
+        st.FrameBorderSize = D.border > 0 ? 1.0f : 0.0f; st.PopupBorderSize = D.border > 0 ? D.border : 1.0f;
+        ImVec4 bdr = g_design == DS_CRYSTAL ? ImVec4(0.85f, 0.89f, 1.0f, 0.75f) : g_design == DS_COMIC ? ImVec4(0, 0, 0, 1)
+                   : Mix(V4(S.bg), V4(S.accent), 0.35f);
+        c[ImGuiCol_Border] = bdr;
+        if (g_design == DS_CRYSTAL) { st.ChildBorderSize = 1.0f; st.WindowBorderSize = 1.0f; }
+    }
     st.ScaleAllSizes(g_dpiScale * S.uiScale);
     ImGui::GetStyle() = st;
+}
+
+// ---- a game design's typefaces: an atlas of their own each, made on a second thread and kept. Opening a game
+// never waits for it (your own letters show until it's there - a blink), and your own fonts aren't rebuilt.
+struct DesignFonts {
+    int design = 0; float scale = 0;
+    std::unique_ptr<ImFontAtlas> atlas; ImFont* f[7] = {};
+    ID3D11ShaderResourceView* tex = nullptr; ULONGLONG used = 0;
+    std::vector<unsigned char> px; int w = 0, h = 0;       // filled by the thread, gone once it's on the graphics card
+};
+static std::mutex g_dfMx;
+static std::vector<std::unique_ptr<DesignFonts>> g_dfDone;  // finished by the thread, waiting for the UI thread
+static std::map<int, std::unique_ptr<DesignFonts>> g_dfCache;
+static std::set<int> g_dfAsked;                             // being made right now (UI thread only)
+static void MakeDesignFonts(int design, float s) {          // second thread
+    auto out = std::make_unique<DesignFonts>(); out->design = design; out->scale = s;
+    out->atlas = std::make_unique<ImFontAtlas>();
+    ImFontAtlas& at = *out->atlas;
+    at.Flags |= ImFontAtlasFlags_NoMouseCursors;
+    static const ImWchar latin[] = {0x0020, 0x024F, 0x2000, 0x206F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0};
+    static const ImWchar all[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0};
+    static const ImWchar sym[] = {0x2190, 0x21FF, 0x2500, 0x26FF, 0x2700, 0x27BF, 0};
+    wchar_t winDir[MAX_PATH]; GetWindowsDirectoryW(winDir, MAX_PATH);
+    auto winFont = [&](const wchar_t* n) { std::string d; ReadFileAll(fs::path(winDir) / L"Fonts" / n, d); return d; };
+    const std::string segoe = winFont(L"segoeui.ttf"), segsym = winFont(L"seguisym.ttf"), tah = winFont(L"tahoma.ttf"), tahb = winFont(L"tahomabd.ttf");
+    auto mem = [&](const std::string& d, float size, const ImWchar* rg, bool merge) -> ImFont* {
+        if (d.empty()) return nullptr;
+        ImFontConfig c; c.FontDataOwnedByAtlas = false; c.OversampleH = 2; c.OversampleV = 1; c.MergeMode = merge;
+        return at.AddFontFromMemoryTTF((void*)d.data(), (int)d.size(), size, &c, rg);
+    };
+    auto add = [&](int id, float px, bool body) -> ImFont* {
+        float size = px * s; ImFont* f = nullptr;
+        if (id == DF_TAHOMA || id == DF_TAHOMA_B) {
+            f = mem(id == DF_TAHOMA ? tah : tahb, size, latin, false);
+            if (!f) id = id == DF_TAHOMA ? DF_GROTESK : DF_GROTESK_SEMI;
+        }
+        if (!f && id) {
+            HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+            HGLOBAL hg = r ? LoadResource(nullptr, r) : nullptr; void* data = hg ? LockResource(hg) : nullptr;
+            if (data) {
+                ImFontConfig c; c.FontDataOwnedByAtlas = false;
+                bool pix = id == DF_PIXEL || id == DF_TERMINAL;
+                c.OversampleH = pix ? 1 : 2; c.OversampleV = 1; c.PixelSnapH = pix;
+                f = at.AddFontFromMemoryTTF(data, (int)SizeofResource(nullptr, r), size, &c, latin);
+            }
+        }
+        if (!f) return nullptr;
+        mem(segoe, size, body ? all : latin, true);         // letters the face doesn't have
+        mem(segsym, size, sym, true);
+        return f;
+    };
+    const Design& D = kDesigns[design];
+    out->f[0] = add(D.fBody, 16.5f * D.bodyK, true);  out->f[1] = add(D.fBody, 13.5f * D.bodyK, true);
+    out->f[2] = add(D.fBold, 16.5f * D.bodyK, true);  out->f[3] = add(D.fDisplay, 28.0f * D.displayK, false);
+    out->f[4] = add(D.fDisplay, 40.0f * D.displayK, false); out->f[5] = add(D.fDisplay, 58.0f * D.displayK, false);
+    out->f[6] = add(D.fDisplay, 32.0f * D.displayK, false);
+    bool ok = true; for (auto* f : out->f) ok = ok && f;
+    unsigned char* px = nullptr;
+    if (ok) at.GetTexDataAsRGBA32(&px, &out->w, &out->h);
+    if (px) out->px.assign(px, px + (size_t)out->w * out->h * 4);
+    at.ClearTexData(); at.ClearInputData();
+    std::lock_guard<std::mutex> lk(g_dfMx);
+    g_dfDone.push_back(std::move(out));
+}
+// The typefaces for a design, or nothing while they're being made. Called before a frame starts.
+static DesignFonts* GetDesignFonts(int design) {
+    float s = g_dpiScale * S.uiScale;
+    {
+        std::vector<std::unique_ptr<DesignFonts>> got;
+        { std::lock_guard<std::mutex> lk(g_dfMx); got.swap(g_dfDone); }
+        for (auto& d : got) {
+            g_dfAsked.erase(d->design);
+            if (d->px.empty() || d->scale != s) { if (d->px.empty()) g_dfCache[d->design] = std::move(d); continue; }   // empty = couldn't: don't try forever
+            D3D11_TEXTURE2D_DESC td{}; td.Width = d->w; td.Height = d->h; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA sd{d->px.data(), (UINT)d->w * 4, 0};
+            ID3D11Texture2D* t = nullptr;
+            if (SUCCEEDED(g_pd3dDevice->CreateTexture2D(&td, &sd, &t))) { g_pd3dDevice->CreateShaderResourceView(t, nullptr, &d->tex); t->Release(); }
+            d->px.clear(); d->px.shrink_to_fit();
+            if (d->tex) d->atlas->SetTexID((ImTextureID)(intptr_t)d->tex);
+            d->used = GetTickCount64();
+            g_dfCache[d->design] = std::move(d);
+        }
+    }
+    for (auto it = g_dfCache.begin(); it != g_dfCache.end();) {                 // other size now, or not looked at for long
+        bool old = it->second->scale != s || (g_dfCache.size() > 6 && it->first != design && GetTickCount64() - it->second->used > 60000);
+        if (old) { TrashTexture(it->second->tex); it = g_dfCache.erase(it); } else ++it;
+    }
+    if (!design) return nullptr;
+    auto it = g_dfCache.find(design);
+    if (it != g_dfCache.end()) { it->second->used = GetTickCount64(); return it->second->tex ? it->second.get() : nullptr; }
+    if (g_dfAsked.insert(design).second) std::thread(MakeDesignFonts, design, s).detach();
+    return nullptr;
 }
 
 static void BuildFonts() {
@@ -3646,7 +3937,44 @@ static bool DominantColor(const uint32_t* px, size_t n, float out[3]) {
     return true;
 }
 
-static ID3D11ShaderResourceView* LoadImageTexture(const fs::path& file, int& w, int& h, int maxSide, float* accentOut = nullptr, bool* accentOk = nullptr) {
+// A whole colour scheme from a game's art: the art's main hue tints the dark backgrounds, its strongest
+// colour becomes the accent. out: accent, bg, panel, panel2, text, dim.
+static bool GamePalette(const uint32_t* px, size_t n, float out[6][3]) {
+    double hw[36] = {}, aw[36] = {}, ac[36][3] = {}, sat = 0, val = 0, cnt = 0;
+    size_t step = std::max<size_t>(1, n / 12000);
+    for (size_t i = 0; i < n; i += step) {
+        uint32_t c = px[i];
+        float b = (c & 255) / 255.f, g = ((c >> 8) & 255) / 255.f, r = ((c >> 16) & 255) / 255.f, hh, ss, vv;
+        ImGui::ColorConvertRGBtoHSV(r, g, b, hh, ss, vv);
+        sat += ss; val += vv; cnt++;
+        int k = std::min(35, (int)(hh * 36));
+        if (ss > 0.15f && vv > 0.12f) hw[k] += ss * vv;
+        if (ss > 0.30f && vv > 0.30f) { double w = ss * ss * vv; aw[k] += w; ac[k][0] += r * w; ac[k][1] += g * w; ac[k][2] += b * w; }
+    }
+    if (cnt < 16) return false;
+    auto peak = [](const double* hist) { int best = -1; double bw = 0;
+        for (int k = 0; k < 36; k++) { double w = hist[k] + 0.5 * (hist[(k + 35) % 36] + hist[(k + 1) % 36]); if (w > bw) { bw = w; best = k; } }
+        return best; };
+    float meanS = (float)(sat / cnt), meanV = (float)(val / cnt);
+    int dom = peak(hw), ak = peak(aw);
+    float H = dom >= 0 ? (dom + 0.5f) / 36.0f : 0.6f;
+    float tint = dom >= 0 ? std::clamp(meanS * 1.1f, 0.16f, 0.55f) : 0.03f;
+    if (ak >= 0 && aw[ak] > cnt * 0.002) {
+        float r = (float)(ac[ak][0] / aw[ak]), g = (float)(ac[ak][1] / aw[ak]), b = (float)(ac[ak][2] / aw[ak]), hh, ss, vv;
+        ImGui::ColorConvertRGBtoHSV(r, g, b, hh, ss, vv);
+        ImGui::ColorConvertHSVtoRGB(hh, std::clamp(ss * 1.1f, 0.55f, 0.95f), std::clamp(vv, 0.80f, 1.0f), out[0][0], out[0][1], out[0][2]);
+    } else ImGui::ColorConvertHSVtoRGB(H, dom >= 0 ? 0.25f : 0.0f, 0.92f, out[0][0], out[0][1], out[0][2]);   // black-and-white art
+    float bv = std::clamp(0.055f + meanV * 0.08f, 0.06f, 0.11f);
+    ImGui::ColorConvertHSVtoRGB(H, tint, bv, out[1][0], out[1][1], out[1][2]);
+    ImGui::ColorConvertHSVtoRGB(H, tint * 0.95f, bv + 0.035f, out[2][0], out[2][1], out[2][2]);
+    ImGui::ColorConvertHSVtoRGB(H, tint * 0.85f, bv + 0.085f, out[3][0], out[3][1], out[3][2]);
+    ImGui::ColorConvertHSVtoRGB(H, 0.05f, 0.94f, out[4][0], out[4][1], out[4][2]);
+    ImGui::ColorConvertHSVtoRGB(H, 0.13f, 0.64f, out[5][0], out[5][1], out[5][2]);
+    return true;
+}
+
+static ID3D11ShaderResourceView* LoadImageTexture(const fs::path& file, int& w, int& h, int maxSide, float* accentOut = nullptr, bool* accentOk = nullptr,
+                                                  float (*palOut)[3] = nullptr, bool* palOk = nullptr) {
     IWICImagingFactory* fac = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory, (void**)&fac)) || !fac) return nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
@@ -3665,6 +3993,7 @@ static ID3D11ShaderResourceView* LoadImageTexture(const fs::path& file, int& w, 
             if (SUCCEEDED(cv->CopyPixels(nullptr, iw * 4, (UINT)(px.size() * 4), (BYTE*)px.data()))) {
                 srv = TextureFromBGRA(px.data(), (int)iw, (int)ih); w = (int)iw; h = (int)ih;
                 if (accentOut && accentOk) *accentOk = DominantColor(px.data(), px.size(), accentOut);
+                if (palOut && palOk) *palOk = GamePalette(px.data(), px.size(), palOut);
             }
         }
     }
@@ -3690,8 +4019,11 @@ static void EnsureArt(Game& g) {
     if (!g.customCover.empty()) c = g.customCover;          // your own pictures win
     if (!g.customBanner.empty()) b = g.customBanner;
     std::error_code ec;
-    if (!c.empty() && fs::exists(ArtDir() / U2W(c), ec)) g.coverTex = LoadImageTexture(ArtDir() / U2W(c), g.coverW, g.coverH, 600, g.coverAccent, &g.hasCoverAccent);
-    if (!b.empty() && fs::exists(ArtDir() / U2W(b), ec)) g.bannerTex = LoadImageTexture(ArtDir() / U2W(b), g.bannerW, g.bannerH, 1920);
+    // the game theme comes from the big art (or the cover when there's none)
+    bool bannerOk = !b.empty() && fs::exists(ArtDir() / U2W(b), ec);
+    if (!c.empty() && fs::exists(ArtDir() / U2W(c), ec)) g.coverTex = LoadImageTexture(ArtDir() / U2W(c), g.coverW, g.coverH, 600, g.coverAccent, &g.hasCoverAccent,
+                                                                                         bannerOk ? nullptr : g.thPal, &g.hasThPal);
+    if (bannerOk) g.bannerTex = LoadImageTexture(ArtDir() / U2W(b), g.bannerW, g.bannerH, 1920, nullptr, nullptr, g.thPal, &g.hasThPal);
 }
 
 // Search results for the "pick the right game" window
@@ -3860,7 +4192,14 @@ static std::string Titled(const char* t) {          // "BACK UP ANTI OCD" -> "Ba
     if (o.rfind("Anti ocd", 0) == 0) o.replace(0, 8, "ANTI OCD");
     return o;
 }
+static std::string g_setJump, g_setFlash; static ULONGLONG g_setFlashAt = 0;     // Settings search: jump to a section
 static void SectionLabel(const char* t) {
+    if (!g_setJump.empty() && g_setJump == t) { ImGui::SetScrollHereY(0.0f); g_setJump.clear(); g_setFlash = t; g_setFlashAt = GetTickCount64(); }
+    if (!g_setFlash.empty() && g_setFlash == t) {          // the section you jumped to lights up for a moment
+        float k = 1.0f - (GetTickCount64() - g_setFlashAt) / 1600.0f;
+        if (k <= 0) g_setFlash.clear();
+        else { ImVec2 p = ImGui::GetCursorScreenPos(); ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x - Sc(8), p.y - Sc(3)), ImVec2(p.x + ImGui::GetContentRegionAvail().x, p.y + ImGui::GetFontSize() + Sc(5)), U32(ImVec4(S.accent[0], S.accent[1], S.accent[2], 0.28f * k)), Sc(3)); }
+    }
     if (Ink()) {      // a small heading with a hairline running to the edge
         ImGui::PushFont(F_Bold);
         std::string tt = Titled(t);
@@ -4200,6 +4539,19 @@ static void DrawRatingBar(Game& g) {
 static std::string g_shelfFilter;        // "" = every game
 static std::string g_genreFilter;        // "" = every genre
 static bool HasShelf(const Game& g, const std::string& sh) { return std::find(g.shelves.begin(), g.shelves.end(), sh) != g.shelves.end(); }
+// Playing / Beaten / Archived come from the marks: not beaten and not archived = Playing.
+// While they're on, your own categories with those names are hidden (kept, back when you turn it off).
+static const char* kStatusCats[3] = {"Playing", "Beaten", "Archived"};
+static int StatusIndex(const std::string& name) {
+    if (!S.statusCats) return -1;
+    std::string l = LowerU(name);
+    for (int k = 0; k < 3; k++) if (l == LowerU(kStatusCats[k])) return k;
+    return -1;
+}
+static bool InStatus(const Game& g, int k) { return k == 0 ? (!g.beatenAt && !g.archivedAt) : k == 1 ? g.beatenAt != 0 : g.archivedAt != 0; }
+static bool StatusShown(int k) { return k == 0; }      // only Playing is a category - beaten and archived are just marks on the game
+static bool InShelfFilter(const Game& g, const std::string& f) { int k = StatusIndex(f); return k >= 0 ? InStatus(g, k) : HasShelf(g, f); }
+static int StatusRank(const Game* g) { return g->beatenAt ? 0 : g->archivedAt ? 1 : 2; }     // ALL GAMES: beaten, then archived, then the rest
 // Search with filters: "time<10h", "unplayed", "genre:horror", "rating>=7", "last>30d", "ttb<12h", "fav", "installed"...
 // Words that aren't filters search the name (and genres).
 static bool ParseDur(const std::string& t, int64_t& out) {          // "10h", "90m", "30min", "2d", "45s", plain number = hours
@@ -4295,14 +4647,20 @@ static void SearchPresetsPopup() {
 static std::vector<Game*> SortedFiltered() {
     std::vector<Game*> v;
     for (auto& g : G) {
-        if ((g.archivedAt != 0) != g_viewArchived) continue;
-        if (!g_shelfFilter.empty() && !HasShelf(g, g_shelfFilter)) continue;
+        if (!InView(g) || MarkHidden(g)) continue;
+        if (!g_shelfFilter.empty() && !InShelfFilter(g, g_shelfFilter)) continue;
         if (!g_genreFilter.empty() && std::find(g.genres.begin(), g.genres.end(), g_genreFilter) == g.genres.end()) continue;
         if (MatchQuery(g, g_search)) v.push_back(&g);
     }
+    if (S.steamList) {
+        std::stable_sort(v.begin(), v.end(), [](Game* a, Game* b) { return LowerU(a->name) < LowerU(b->name); });
+        if (S.statusCats && g_shelfFilter.empty())
+            std::stable_sort(v.begin(), v.end(), [](Game* a, Game* b) { return StatusRank(a) < StatusRank(b); });
+        return v;
+    }
     std::stable_sort(v.begin(), v.end(), [](Game* a, Game* b) {
         if (a->running != b->running) return a->running;
-        if (g_viewArchived && S.sortMode == 3 && a->archivedAt != b->archivedAt) return a->archivedAt > b->archivedAt;
+        if (g_view == 2 && S.sortMode == 3 && a->archivedAt != b->archivedAt) return a->archivedAt > b->archivedAt;
         if (a->favorite != b->favorite) return a->favorite;
         switch (S.sortMode) {
             case 1: if (a->lastPlayed != b->lastPlayed) return a->lastPlayed > b->lastPlayed; break;
@@ -4319,32 +4677,98 @@ static std::vector<Game*> SortedFiltered() {
     return v;
 }
 
-static int CountArchived(bool archived) {
+static int CountView(int view) {
     int n = 0;
-    for (auto& g : G) if ((g.archivedAt != 0) == archived) n++;
+    for (auto& g : G) if (S.oneList || ViewOf(g) == view) n++;
     return n;
 }
 
-static void ShowView(bool archived) {
-    g_viewArchived = archived;
+static void ShowView(int view) {
+    g_view = view;
     auto v = SortedFiltered();
     g_selectedId = v.empty() ? std::string() : v[0]->id;
 }
 
-// Archive = "I've beaten it": off the main list, but playtime, sessions, notes, rating, recordings
+// Archive = deleted / not installed any more: off the main list, but playtime, sessions, notes, rating, recordings
 // and saves all stay (unlike Remove). Tracking and auto-record keep working if you play it again.
 static void SetArchived(Game& g, bool archived) {
     std::string id = g.id, name = g.name;
+    int was = g_view;
     g.archivedAt = archived ? NowUnix() : 0;
     SaveLibrary();
+    if (S.oneList) {                                    // just a mark: the game stays where it is
+        PushToast(archived ? name + " marked as archived" : name + ": ARCHIVED mark removed", 1);
+        return;
+    }
     if (archived) {
         PushToast(name + " archived - find it under Archived", 1);
-        if (!g_viewArchived && g_selectedId == id) { auto v = SortedFiltered(); g_selectedId = v.empty() ? std::string() : v[0]->id; }
+        if (was != 2 && g_selectedId == id) { auto v = SortedFiltered(); g_selectedId = v.empty() ? std::string() : v[0]->id; }
     } else {
         PushToast(name + " is back in your library", 1);
-        g_viewArchived = false;
+        g_view = ViewOf(g);
         g_selectedId = id;
     }
+}
+// Beaten = you've finished it: just a mark on the game (it stays in the library, or in Archived)
+static void SetBeaten(Game& g, bool beaten) {
+    g.beatenAt = beaten ? NowUnix() : 0;
+    SaveLibrary();
+    PushToast(beaten ? g.name + " marked as beaten" : g.name + " no longer marked as beaten", 1);
+}
+// The BEATEN mark: a gold tag with a tick. Returns its width.
+static ImU32 BeatenGold() { return IM_COL32(236, 186, 64, 255); }
+static float DrawMarkTag(ImDrawList* dl, ImVec2 at, bool small, bool shadow, const char* t, ImU32 bg, ImU32 ink, bool tickMark);
+static float DrawBeatenTag(ImDrawList* dl, ImVec2 at, bool small = false, bool shadow = false) {
+    return DrawMarkTag(dl, at, small, shadow, "BEATEN", BeatenGold(), IM_COL32(40, 28, 6, 255), true);
+}
+// The ARCHIVED mark (one-list mode): grey, a little box instead of the tick
+static float DrawArchivedTag(ImDrawList* dl, ImVec2 at, bool small = false, bool shadow = false) {
+    return DrawMarkTag(dl, at, small, shadow, "ARCHIVED", IM_COL32(150, 156, 166, 255), IM_COL32(24, 26, 30, 255), false);
+}
+// The marks as a small round icon (the list): gold with a tick = beaten, grey with a bin = archived. Returns its width.
+static float DrawMarkIcon(ImDrawList* dl, ImVec2 at, float d, bool beaten) {
+    if (!dl) return d;
+    ImVec2 c(at.x + d * 0.5f, at.y + d * 0.5f);
+    float r = d * 0.5f;
+    dl->AddCircleFilled(c, r, beaten ? BeatenGold() : IM_COL32(150, 156, 166, 255), 20);
+    ImU32 ink = beaten ? IM_COL32(40, 28, 6, 255) : IM_COL32(24, 26, 30, 255);
+    float th = std::max(1.2f, d * 0.11f);
+    if (beaten) {
+        ImVec2 pts[3] = {ImVec2(c.x - r * 0.45f, c.y + r * 0.02f), ImVec2(c.x - r * 0.12f, c.y + r * 0.34f), ImVec2(c.x + r * 0.48f, c.y - r * 0.34f)};
+        dl->AddPolyline(pts, 3, ink, 0, th);
+    } else {                                                   // a bin: lid, handle, body with two lines
+        float bw = r * 0.80f, top = c.y - r * 0.30f, bot = c.y + r * 0.52f;
+        dl->AddLine(ImVec2(c.x - bw * 0.62f, top), ImVec2(c.x + bw * 0.62f, top), ink, th);
+        dl->AddRect(ImVec2(c.x - bw * 0.20f, top - r * 0.20f), ImVec2(c.x + bw * 0.20f, top), ink, 0, 0, th * 0.8f);
+        ImVec2 body[4] = {ImVec2(c.x - bw * 0.46f, top + th), ImVec2(c.x - bw * 0.34f, bot), ImVec2(c.x + bw * 0.34f, bot), ImVec2(c.x + bw * 0.46f, top + th)};
+        dl->AddPolyline(body, 4, ink, 0, th * 0.9f);
+        dl->AddLine(ImVec2(c.x - bw * 0.12f, top + r * 0.22f), ImVec2(c.x - bw * 0.10f, bot - r * 0.14f), ink, th * 0.7f);
+        dl->AddLine(ImVec2(c.x + bw * 0.12f, top + r * 0.22f), ImVec2(c.x + bw * 0.10f, bot - r * 0.14f), ink, th * 0.7f);
+    }
+    return d;
+}
+static float DrawMarkTag(ImDrawList* dl, ImVec2 at, bool small, bool shadow, const char* t, ImU32 bg, ImU32 inkC, bool tickMark) {
+    ImFont* f = small ? F_Small : F_Bold;
+    float fs = small ? F_Small->FontSize * 0.92f : F_Small->FontSize * 1.02f;
+    ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, t);
+    float padX = Sc(small ? 5 : 7), padY = Sc(small ? 1.5f : 3), tick = ts.y * 0.62f;
+    ImVec2 a = at, b(at.x + padX * 2 + tick + Sc(4) + ts.x, at.y + ts.y + padY * 2);
+    if (!dl) return b.x - a.x;                              // just measuring
+    float r = (b.y - a.y) * 0.5f;
+    if (shadow) dl->AddRectFilled(ImVec2(a.x + Sc(1), a.y + Sc(2)), ImVec2(b.x + Sc(1), b.y + Sc(2)), IM_COL32(0, 0, 0, 110), r);
+    dl->AddRectFilled(a, b, bg, r);
+    ImU32 ink = inkC;
+    float cx = a.x + padX, cy = (a.y + b.y) * 0.5f;
+    if (tickMark) {                                            // the tick
+        ImVec2 pts[3] = {ImVec2(cx, cy), ImVec2(cx + tick * 0.38f, cy + tick * 0.36f), ImVec2(cx + tick, cy - tick * 0.42f)};
+        dl->AddPolyline(pts, 3, ink, 0, Sc(small ? 1.6f : 2.0f));
+    } else {                                                   // a little box
+        float bx = tick * 0.9f;
+        dl->AddRect(ImVec2(cx, cy - bx * 0.35f), ImVec2(cx + bx, cy + bx * 0.5f), ink, 0, 0, Sc(small ? 1.3f : 1.6f));
+        dl->AddLine(ImVec2(cx - Sc(1), cy - bx * 0.35f), ImVec2(cx + bx + Sc(1), cy - bx * 0.35f), ink, Sc(small ? 2.2f : 2.8f));
+    }
+    dl->AddText(f, fs, ImVec2(cx + tick + Sc(4), a.y + padY), ink, t);
+    return b.x - a.x;
 }
 
 // ------------------------------------------------------------ archive: "back up your saves first?"
@@ -4442,11 +4866,11 @@ static void ToggleShelf(Game& g, const std::string& sh) {
     if (it == g.shelves.end()) g.shelves.push_back(sh); else g.shelves.erase(it);
     SaveLibrary();
 }
-static int ShelfCount(const std::string& sh) { int n = 0; for (auto& g : G) if ((g.archivedAt != 0) == g_viewArchived && HasShelf(g, sh)) n++; return n; }
+static int ShelfCount(const std::string& sh) { int n = 0; for (auto& g : G) if (InView(g) && !MarkHidden(g) && InShelfFilter(g, sh)) n++; return n; }
 
 // "Shelves" submenu items for a game (used by right-click menus and the game page)
 static void ShelfMenuItems(Game& g) {
-    for (auto& sh : S.shelves) if (ImGui::MenuItem(sh.c_str(), nullptr, HasShelf(g, sh))) ToggleShelf(g, sh);
+    for (auto& sh : S.shelves) if (StatusIndex(sh) < 0 && ImGui::MenuItem(sh.c_str(), nullptr, HasShelf(g, sh))) ToggleShelf(g, sh);
     if (!S.shelves.empty()) ImGui::Separator();
     static std::string fresh;
     ImGui::SetNextItemWidth(Sc(180));
@@ -4482,9 +4906,18 @@ static void DrawShelfChips() {      // categories work the same for the library 
         return r;
     };
     if (chip("All", -1, g_shelfFilter.empty())) g_shelfFilter.clear();
+    if (S.statusCats) for (int k = 0; k < 3; k++) if (StatusShown(k)) {
+        std::string sh = kStatusCats[k];
+        ImGui::SameLine(0, Sc(4));
+        ImGui::PushID(k + 6900);
+        if (chip(sh, ShelfCount(sh), g_shelfFilter == sh)) g_shelfFilter = g_shelfFilter == sh ? std::string() : sh;
+        HelpTip(k == 0 ? "Games without the BEATEN or ARCHIVED mark" : k == 1 ? "Games with the BEATEN mark" : "Games with the ARCHIVED mark");
+        ImGui::PopID();
+    }
     static std::string renaming, renameTo;
     for (size_t i = 0; i < S.shelves.size(); i++) {
         std::string sh = S.shelves[i];
+        if (StatusIndex(sh) >= 0) continue;          // shown above, from the marks
         ImGui::SameLine(0, Sc(4));
         ImGui::PushID((int)i + 7000);
         if (chip(sh, ShelfCount(sh), g_shelfFilter == sh)) g_shelfFilter = g_shelfFilter == sh ? std::string() : sh;
@@ -4531,7 +4964,7 @@ static void DrawShelfChips() {      // categories work the same for the library 
 
 static std::string GameSubline(const Game& g) {
     if (g.running) return "Playing  " + FmtClock(g.sessionSecs);
-    if (g.archivedAt) return FmtDuration(g.totalSeconds) + "  \xC2\xB7  archived";
+    if (g.archivedAt && !S.oneList) return FmtDuration(g.totalSeconds) + "  \xC2\xB7  archived";
     std::string t = FmtDuration(g.totalSeconds) + "  \xC2\xB7  " + (g.lastPlayed ? FmtAgo(g.lastPlayed) : std::string("new"));
     if (g.achTotal) t += Fmt("  \xC2\xB7  %d/%d", g.achUnlocked, g.achTotal);
     return t;
@@ -4579,6 +5012,11 @@ static bool DrawCoverCard(Game& g, float w) {
         dl->AddText(F_Small, F_Small->FontSize, ImVec2(c0.x + Sc(12), c0.y + Sc(10)), IM_COL32(0, 0, 0, 255), t);
     }
     if (g.favorite) dl->AddText(F_Body, F_Body->FontSize, ImVec2(c1.x - Sc(22), c0.y + Sc(6)), U32(ImVec4(0.98f, 0.78f, 0.20f, 1)), ICON_STAR);
+    {
+        float tx = c0.x + Sc(8), ty = c1.y - Sc(8) - F_Small->FontSize - Sc(6);
+        if (g.beatenAt) tx += DrawBeatenTag(dl, ImVec2(tx, ty), false, true) + Sc(5);
+        if (g.archivedAt && S.oneList) DrawArchivedTag(dl, ImVec2(tx, ty), false, true);
+    }
     // play strip slides up on hover
     bool played = false;
     if (a > 0.01f && !g.running) {
@@ -4619,7 +5057,8 @@ static void DrawLibraryGrid() {
     auto list = SortedFiltered();
     // header
     ImGui::PushFont(F_Huge);
-    std::string title = g_shelfFilter.empty() ? (g_viewArchived ? "Archived" : "Library") : (g_viewArchived ? "Archived - " + g_shelfFilter : g_shelfFilter);
+    static const char* viewNames[] = {"Library", "Beaten", "Archived"};
+    std::string title = g_shelfFilter.empty() ? std::string(viewNames[g_view]) : (g_view ? std::string(viewNames[g_view]) + " - " + g_shelfFilter : g_shelfFilter);
     if (!g_genreFilter.empty()) title += " - " + g_genreFilter;
     if (Ink()) for (auto& ch : title) ch = (char)toupper((unsigned char)ch);
     ImGui::TextUnformatted(title.c_str());
@@ -4721,7 +5160,7 @@ static void DrawPalette() {
     auto run = [&](const Hit& h, bool play) {
         if (h.g) {
             g_selectedId = h.g->id; g_showHome = false;
-            if ((h.g->archivedAt != 0) != g_viewArchived) ShowView(h.g->archivedAt != 0);
+            if (!InView(*h.g)) ShowView(ViewOf(*h.g));
             g_selectedId = h.g->id;
             if (play && !h.g->running) RequestLaunch(*h.g);
         } else if (!strcmp(h.cmd, "Settings")) g_openSettings = true;
@@ -4797,8 +5236,18 @@ static void GameContextMenu(Game& g) {
     if (g.hasRecordings && ImGui::MenuItem("Open recordings folder", nullptr, false, !g.recordingsDir.empty())) OpenRecordings(g);
     ImGui::Separator();
     if (ImGui::MenuItem("Edit...")) { g_draft = g; g_editorIsNew = false; g_openEditor = true; }
-    if (g.archivedAt) { if (ImGui::MenuItem("Move back to library")) SetArchived(g, false); }
-    else if (ImGui::MenuItem("Archive (beaten / deleted)")) RequestArchive(g);
+    if (g.beatenAt) { if (ImGui::MenuItem("Remove the BEATEN mark")) SetBeaten(g, false); }
+    else if (ImGui::MenuItem("Mark as beaten")) SetBeaten(g, true);
+    if (g.archivedAt) { if (ImGui::MenuItem(S.oneList ? "Remove the ARCHIVED mark" : "Move back to library")) SetArchived(g, false); }
+    else if (ImGui::MenuItem(S.oneList ? "Mark as archived (deleted / not installed)" : "Archive (deleted / not installed)")) RequestArchive(g);
+    if (S.gameThemes && ImGui::BeginMenu("Game theme (beta)")) {
+        if (ImGui::MenuItem("Automatic", nullptr, g.themeMode == -1)) { g.themeMode = -1; SaveLibrary(); }
+        if (ImGui::MenuItem("Off - use my own colours", nullptr, g.themeMode == 0)) { g.themeMode = 0; SaveLibrary(); }
+        ImGui::Separator();
+        ImGui::TextDisabled("Or give it this design:");
+        for (int k = 1; k < kDesignCount; k++) if (ImGui::MenuItem(kDesigns[k].name, nullptr, g.themeMode == k)) { g.themeMode = k; SaveLibrary(); }
+        ImGui::EndMenu();
+    }
     if (ImGui::MenuItem("Remove...")) { g_removeId = g.id; g_openRemove = true; }
 }
 
@@ -4841,19 +5290,19 @@ static void DrawSidebar(float width) {
 
     // Search + sort
     ImGui::SetNextItemWidth(-(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x));
-    ImGui::InputTextWithHint("##search", g_viewArchived ? "Search archived...      Ctrl+K" : "Search library...      Ctrl+K", &g_search);
+    ImGui::InputTextWithHint("##search", g_view == 2 ? "Search archived...      Ctrl+K" : "Search library...      Ctrl+K", &g_search);
     ImGui::SameLine();
     if (ImGui::ArrowButton("##spre", ImGuiDir_Down)) ImGui::OpenPopup("##searchpresets");
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Saved searches and search filters");
     SearchPresetsPopup();
-    // Library | Archived
-    {
-        int nLib = CountArchived(false), nArc = CountArchived(true);
+    // Library | Archived (unless it's one list)
+    if (!S.oneList) {
+        int nIn[3] = {CountView(0), 0, CountView(2)};
         float avail = ImGui::GetContentRegionAvail().x, gap = Sc(4), bw = (avail - gap) * 0.5f;
         ImGui::PushFont(F_Small);
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S.rounding * 0.7f);
-        for (int i = 0; i < 2; i++) {
-            bool on = (i == 1) == g_viewArchived;
+        for (int i = 0; i < 3; i += 2) {
+            bool on = i == g_view;
             if (i) ImGui::SameLine(0, gap);
             if (Ink()) {
                 ImGui::PushStyleColor(ImGuiCol_Button, on ? V4(S.text) : ImVec4(0, 0, 0, 0));
@@ -4866,10 +5315,10 @@ static void DrawSidebar(float width) {
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, V4(S.accent));
             ImGui::PushStyleColor(ImGuiCol_Text, on ? OnAccent() : V4(S.dim));
             }
-            std::string lbl = i == 0 ? Fmt("Library  %d##vlib", nLib) : Fmt("Archived  %d##varc", nArc);
-            if (ImGui::Button(lbl.c_str(), ImVec2(bw, 0)) && !on) ShowView(i == 1);
+            std::string lbl = i == 0 ? Fmt("Library  %d##vlib", nIn[0]) : Fmt("Archived  %d##varc", nIn[2]);
+            if (ImGui::Button(lbl.c_str(), ImVec2(bw, 0)) && !on) ShowView(i);
             ImGui::PopStyleColor(4);
-            if (i == 1) HelpTip("Games you've beaten or deleted - their playtime, notes, recordings and saves are all kept here");
+            if (i == 2) HelpTip("Games you've deleted or don't have installed - their playtime, notes, recordings and saves are all kept here");
         }
         ImGui::PopStyleVar();
         ImGui::PopFont();
@@ -4877,7 +5326,7 @@ static void DrawSidebar(float width) {
     DrawShelfChips();
     {   // genre picker: every genre in this view, with how many games
         std::map<std::string, int> cnt;
-        for (auto& g : G) if ((g.archivedAt != 0) == g_viewArchived) for (auto& ge : g.genres) cnt[ge]++;
+        for (auto& g : G) if (InView(g)) for (auto& ge : g.genres) cnt[ge]++;
         if (!cnt.empty() || !g_genreFilter.empty()) {
             ImGui::PushFont(F_Small);
             ImGui::SetNextItemWidth(-FLT_MIN);
@@ -4906,13 +5355,43 @@ static void DrawSidebar(float width) {
         ImGui::SameLine();
     }
     ImGui::AlignTextToFramePadding();
-    int shown = CountArchived(g_viewArchived);
-    ImGui::TextDisabled("%d %s%s", shown, g_viewArchived ? "archived" : "game", (!g_viewArchived && shown != 1) ? "s" : "");
+    int shown = CountView(g_view), hiddenN = 0;
+    for (auto& g : G) if (InView(g) && MarkHidden(g)) hiddenN++;
+    {                                                   // "14 games v": click to leave out beaten / archived games
+        std::string lbl = hiddenN ? Fmt("%d/%d games", shown - hiddenN, shown)
+                                  : Fmt("%d %s%s", shown, g_view == 2 && !S.oneList ? "archived" : "game", (g_view == 0 || S.oneList) && shown != 1 ? "s" : "");
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, hiddenN ? V4(S.text) : V4(S.dim));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Sc(4), ImGui::GetStyle().FramePadding.y));
+        if (ImGui::Button((lbl + "    ##showmarks").c_str())) ImGui::OpenPopup("##showmarkspop");
+        {   // a little down arrow at the end
+            ImVec2 mx = ImGui::GetItemRectMax(), mn = ImGui::GetItemRectMin();
+            float cx = mx.x - Sc(8), cy = (mn.y + mx.y) * 0.5f, a = Sc(3.5f);
+            ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(cx - a, cy - a * 0.5f), ImVec2(cx + a, cy - a * 0.5f), ImVec2(cx, cy + a * 0.7f),
+                                                          U32(hiddenN ? V4(S.text) : V4(S.dim)));
+        }
+        ImGui::PopStyleVar(); ImGui::PopStyleColor(2);
+        HelpTip(hiddenN ? "Some games are left out - click to show them again" : "Leave beaten or archived games out of the list");
+        if (ImGui::BeginPopup("##showmarkspop")) {
+            ImGui::TextDisabled("Show in the list");
+            bool ch = ImGui::Checkbox("Beaten games", &S.showBeaten);
+            ImGui::BeginDisabled(!S.oneList);
+            ch |= ImGui::Checkbox("Archived games", &S.showArchived);
+            ImGui::EndDisabled();
+            if (ch) SaveSettings();
+            ImGui::EndPopup();
+        }
+    }
     ImGui::SameLine();
     float comboW = Sc(120);
     ImGui::SetCursorPosX(ContentRightLocal() - comboW);
     ImGui::SetNextItemWidth(comboW);
-    if (ImGui::Combo("##sort", &S.sortMode, sorts, IM_ARRAYSIZE(sorts))) SaveSettings();
+    if (S.steamList) {                                  // sorted like Steam: A-Z (Settings > Layout)
+        ImGui::BeginDisabled();
+        if (ImGui::BeginCombo("##sortst", "A-Z (Steam)")) ImGui::EndCombo();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Sorted A-Z like Steam - turn it off in Settings > Layout to pick another order");
+    } else if (ImGui::Combo("##sort", &S.sortMode, sorts, IM_ARRAYSIZE(sorts))) SaveSettings();
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, Sc(2)));
 
@@ -4922,11 +5401,67 @@ static void DrawSidebar(float width) {
     if (moveBtn) footer += F_Small->FontSize + ImGui::GetStyle().FramePadding.y * 2 + ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("##list", ImVec2(0, -footer), ImGuiChildFlags_None);
     auto list = SortedFiltered();
-    float rowH = S.compactList ? Sc(40) : Sc(58);
-    float iconSz = rowH - (S.compactList ? Sc(12) : Sc(16));
+    const bool slim = S.slimList;                                  // Steam-thin rows
+    const bool oneLine = slim || S.compactList;
+    float rowH = slim ? Sc(24) : S.compactList ? Sc(40) : Sc(58);
+    float iconSz = slim ? Sc(18) : rowH - (S.compactList ? Sc(12) : Sc(16));
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    for (Game* gp : list) {
-        Game& g = *gp;
+    // Steam-style groups: FAVORITES, each category, UNCATEGORIZED - a game can be in more than one, like in Steam
+    struct Row { Game* g = nullptr; std::string head; int count = 0; int grp = 0; };
+    std::vector<Row> rows;
+    {
+        bool grouping = S.steamList && S.steamGroups && g_shelfFilter.empty();
+        std::vector<std::pair<std::string, std::vector<Game*>>> groups;
+        if (grouping) {
+            std::vector<Game*> az = list, fav, unc;                  // groups are A-Z; ALL GAMES keeps beaten, archived, rest
+            std::stable_sort(az.begin(), az.end(), [](Game* a, Game* b) { return LowerU(a->name) < LowerU(b->name); });
+            for (Game* x : az) { if (x->favorite) fav.push_back(x); if (x->shelves.empty()) unc.push_back(x); }
+            if (!fav.empty()) groups.push_back({"FAVORITES", fav});
+            if (S.statusCats) for (int k = 0; k < 3; k++) if (StatusShown(k)) {
+                std::vector<Game*> in; for (Game* x : az) if (InStatus(*x, k)) in.push_back(x);
+                if (!in.empty()) groups.push_back({kStatusCats[k], in});
+            }
+            for (auto& sh : S.shelves) {
+                if (StatusIndex(sh) >= 0) continue;
+                std::vector<Game*> in; for (Game* x : az) if (HasShelf(*x, sh)) in.push_back(x);
+                if (!in.empty()) groups.push_back({sh, in});
+            }
+            if (groups.empty()) grouping = false;                    // nothing to group by: a plain list
+            else if (S.statusCats) groups.push_back({"All games", list});
+            else if (!unc.empty()) groups.push_back({"UNCATEGORIZED", unc});
+        }
+        if (!grouping) for (Game* x : list) rows.push_back({x, "", 0, 0});
+        else for (size_t gi = 0; gi < groups.size(); gi++) {
+            auto& [name, games] = groups[gi];
+            rows.push_back({nullptr, name, (int)games.size(), (int)gi});
+            bool folded = std::find(S.foldedGroups.begin(), S.foldedGroups.end(), name) != S.foldedGroups.end();
+            if (!folded) for (Game* x : games) rows.push_back({x, "", 0, (int)gi});
+        }
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, slim ? Sc(1) : ImGui::GetStyle().ItemSpacing.y));
+    for (auto& row : rows) {
+        if (!row.g) {                                               // a group header
+            ImGui::PushID(("##grp" + row.head).c_str());
+            bool folded = std::find(S.foldedGroups.begin(), S.foldedGroups.end(), row.head) != S.foldedGroups.end();
+            ImVec2 hp = ImGui::GetCursorScreenPos(); float hw = ImGui::GetContentRegionAvail().x, hh = slim ? Sc(24) : Sc(26);
+            if (ImGui::InvisibleButton("##h", ImVec2(hw, hh))) {
+                if (folded) S.foldedGroups.erase(std::remove(S.foldedGroups.begin(), S.foldedGroups.end(), row.head), S.foldedGroups.end());
+                else S.foldedGroups.push_back(row.head);
+                SaveSettings();
+            }
+            bool hov = ImGui::IsItemHovered();
+            ImU32 hc = U32(hov ? V4(S.text) : V4(S.dim));
+            float cx = hp.x + Sc(12), cy = hp.y + hh * 0.5f, a = Sc(4);
+            if (folded) dl->AddTriangleFilled(ImVec2(cx - a * 0.5f, cy - a), ImVec2(cx - a * 0.5f, cy + a), ImVec2(cx + a * 0.8f, cy), hc);
+            else dl->AddTriangleFilled(ImVec2(cx - a, cy - a * 0.5f), ImVec2(cx + a, cy - a * 0.5f), ImVec2(cx, cy + a * 0.8f), hc);
+            std::string label = row.head; for (auto& ch : label) ch = (char)toupper((unsigned char)ch);
+            label += Fmt("  (%d)", row.count);
+            dl->AddText(F_Small, F_Small->FontSize, ImVec2(cx + Sc(12), cy - F_Small->FontSize * 0.5f), hc, label.c_str());
+            ImGui::PopID();
+            continue;
+        }
+        Game& g = *row.g;
+        ImGui::PushID(row.grp);
         ImGui::PushID(g.id.c_str());
         bool sel = g.id == g_selectedId;
         ImVec2 p = ImGui::GetCursorScreenPos();
@@ -4951,11 +5486,11 @@ static void DrawSidebar(float width) {
         } else if (sel) {
             dl->AddRectFilled(ImVec2(p.x, p.y + rowH * 0.25f), ImVec2(p.x + Sc(3), p.y + rowH * 0.75f), U32(V4(S.accent)), Sc(2));
         }
-        float x = p.x + Sc(10);
-        float ir = std::max(4.0f, S.rounding * 0.7f);
+        float x = p.x + (slim ? Sc(8) : Sc(10));
+        float ir = slim ? std::min(Sc(3), std::max(2.0f, S.rounding * 0.4f)) : std::max(4.0f, S.rounding * 0.7f);
         DrawGameIcon(dl, g, ImVec2(x, p.y + (rowH - iconSz) * 0.5f), iconSz, ir);
-        x += iconSz + Sc(10);
-        float right = p.x + w - Sc(10);
+        x += iconSz + (slim ? Sc(8) : Sc(10));
+        float right = p.x + w - (slim ? Sc(6) : Sc(10));
         // favourite star
         if (g.favorite) {
             ImVec2 ss = ImGui::CalcTextSize(ICON_STAR);
@@ -4963,12 +5498,30 @@ static void DrawSidebar(float width) {
             dl->AddText(ImVec2(right, p.y + (rowH - ss.y) * 0.5f), U32(ImVec4(0.98f, 0.78f, 0.20f, 1)), ICON_STAR);
             right -= Sc(6);
         }
+        const float md = std::min(rowH - Sc(6), F_Small->FontSize + Sc(3));     // mark icon size
+        if (S.markIcons && g.beatenAt) { right -= md; DrawMarkIcon(dl, ImVec2(right, p.y + (rowH - md) * 0.5f), md, true); right -= Sc(4); }
+        if (S.markIcons && g.archivedAt && S.oneList) { right -= md; DrawMarkIcon(dl, ImVec2(right, p.y + (rowH - md) * 0.5f), md, false); right -= Sc(4); }
+        if (!S.markIcons && g.beatenAt) {                   // the BEATEN mark
+            float th = F_Small->FontSize * 0.92f + Sc(3);
+            float tw = DrawBeatenTag(nullptr, ImVec2(0, 0), true);   // measure
+            right -= tw;
+            DrawBeatenTag(dl, ImVec2(right, p.y + (rowH - th) * 0.5f), true);
+            right -= Sc(6);
+        }
+        if (!S.markIcons && g.archivedAt && S.oneList) {    // the ARCHIVED mark
+            float th = F_Small->FontSize * 0.92f + Sc(3);
+            float tw = DrawArchivedTag(nullptr, ImVec2(0, 0), true);
+            right -= tw;
+            DrawArchivedTag(dl, ImVec2(right, p.y + (rowH - th) * 0.5f), true);
+            right -= Sc(6);
+        }
         if (g.rating) {
             right -= DrawRatingBadge(dl, g.rating, right, p.y + rowH * 0.5f);
             right -= Sc(6);
         }
         ImVec4 tc = V4(S.text);
-        if (S.compactList) {
+        if (slim && g.running) tc = GreenCol();                    // like Steam: a running game's name turns green
+        if (oneLine) {
             float ty = p.y + (rowH - F_Body->FontSize) * 0.5f;
             ImGui::PushClipRect(ImVec2(x, p.y), ImVec2(right, p.y + rowH), true);
             dl->AddText(F_Body, F_Body->FontSize, ImVec2(x, ty), U32(tc), g.name.c_str());
@@ -4980,25 +5533,32 @@ static void DrawSidebar(float width) {
             std::string sub;
             ImVec4 sc = V4(S.dim);
             if (g.running) { sub = ICON_DOT " Playing  " + FmtClock(g.sessionSecs); sc = GreenCol(); }
-            else if (g.archivedAt) sub = FmtDuration(g.totalSeconds) + "  \xC2\xB7  archived " + FmtDate(g.archivedAt);
+            else if (g.archivedAt && !S.oneList) sub = FmtDuration(g.totalSeconds) + "  \xC2\xB7  archived " + FmtDate(g.archivedAt);
             else sub = FmtDuration(g.totalSeconds) + "  \xC2\xB7  " + (g.lastPlayed ? FmtAgo(g.lastPlayed) : std::string("Not played yet"));
             dl->AddText(F_Small, F_Small->FontSize, ImVec2(x, p.y + rowH * 0.5f + Sc(2)), U32(sc), sub.c_str());
             ImGui::PopClipRect();
         }
-        if (S.compactList && g.running) {
+        if (S.compactList && !slim && g.running) {
             dl->AddCircleFilled(ImVec2(p.x + Sc(10) + iconSz - Sc(1), p.y + (rowH + iconSz) * 0.5f - Sc(1)), Sc(4.5f), U32(GreenCol()));
         }
+        if (slim && hovered) {                                      // the playtime line doesn't fit: show it on hover
+            std::string marks = std::string(g.beatenAt ? "\nBeaten " + FmtDate(g.beatenAt, "%d %B %Y") : "") +
+                                (g.archivedAt && S.oneList ? "\nArchived " + FmtDate(g.archivedAt, "%d %B %Y") : "");
+            if (g.running) ImGui::SetTooltip("Playing now  %s%s", FmtClock(g.sessionSecs).c_str(), marks.c_str());
+            else ImGui::SetTooltip("%s  \xC2\xB7  %s%s", FmtDuration(g.totalSeconds).c_str(), g.lastPlayed ? FmtAgo(g.lastPlayed).c_str() : "Not played yet", marks.c_str());
+        }
         (void)hovered;
-        ImGui::PopID();
+        ImGui::PopID(); ImGui::PopID();
     }
+    ImGui::PopStyleVar();
     if (list.empty()) {
         ImGui::Dummy(ImVec2(0, Sc(20)));
         ImGui::PushStyleColor(ImGuiCol_Text, V4(S.dim));
-        if (g_viewArchived && CountArchived(true) == 0)
-            ImGui::TextWrapped("No archived games yet.\n\nBeaten a game? Right-click it (or use Archive on its page). "
-                               "It leaves your library, but its playtime, notes, recordings and saves stay here.");
-        else ImGui::TextWrapped(CountArchived(false) == 0 && !g_viewArchived ? "Your library is empty.\nAdd a game below, or drag an .exe onto this window."
-                                                                            : "No games match your search.");
+        if (g_view == 2 && CountView(2) == 0)
+            ImGui::TextWrapped("No archived games yet.\n\nDeleted a game, or don't have it installed any more? Right-click it (or use "
+                               "Archive on its page). It leaves your library, but its playtime, notes, recordings and saves stay here.");
+        else ImGui::TextWrapped(CountView(0) == 0 && g_view == 0 ? "Your library is empty.\nAdd a game below, or drag an .exe onto this window."
+                                                                 : "No games match your search.");
         ImGui::PopStyleColor();
     }
     ImGui::EndChild();
@@ -5010,12 +5570,27 @@ static void DrawSidebar(float width) {
         bool moving = !CloudIdle() || g_driveWaitUntil;
         if (local > 0 || moving) {
             ImGui::PushFont(F_Small);
-            std::string lbl = moving ? (g_driveWaitUntil ? std::string("STARTING GOOGLE DRIVE...") : std::string("MOVING TO GOOGLE DRIVE..."))
-                                     : Fmt("MOVE ALL LOCAL VIDEOS TO GOOGLE DRIVE (%d)", local);
-            ImGui::BeginDisabled(moving);
-            if (ImGui::Button((lbl + "###moveall").c_str(), ImVec2(-FLT_MIN, 0))) StartMoveToDrive("");
-            ImGui::EndDisabled();
-            HelpTip(moving ? "One video at a time - Settings > Recording shows the progress" : "Every game's videos that are still on this PC go to its Google Drive folder. Starts Google Drive if it isn't running.");
+            int pct = g_cloudPct; size_t left; std::string cst;
+            { std::lock_guard<std::mutex> lk(g_cloudMx); left = g_cloudJobs.size(); cst = g_cloudStatus; }
+            bool paused = moving && S.cloudUpload && S.gdPauseInGame && g_gameRunning;
+            std::string lbl = !moving ? Fmt("MOVE ALL LOCAL VIDEOS TO GOOGLE DRIVE (%d)", local)
+                            : g_driveWaitUntil ? std::string("STARTING GOOGLE DRIVE...")
+                            : std::string(paused ? "PAUSED WHILE YOU PLAY" : S.cloudUpload ? "UPLOADING" : "MOVING TO GOOGLE DRIVE") + (pct >= 0 ? Fmt("  %d%%", pct) : std::string()) +
+                              (left ? Fmt("  -  %d MORE", (int)left) : std::string());
+            if (ImGui::Button((lbl + "###moveall").c_str(), ImVec2(-FLT_MIN, 0))) { if (moving) ImGui::OpenPopup("##movepop"); else StartMoveToDrive(""); }
+            if (moving && pct >= 0) {                     // a thin progress line along the bottom of the button
+                ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x, b.y - Sc(3)), ImVec2(a.x + (b.x - a.x) * pct / 100.0f, b.y), U32(V4(S.accent)));
+            }
+            HelpTip(moving ? "Click for the details, or to stop" : "Every game's videos that are still on this PC go to its Google Drive folder. Starts Google Drive if it isn't running.");
+            if (ImGui::BeginPopup("##movepop")) {
+                ImGui::PushTextWrapPos(Sc(420)); ImGui::TextUnformatted(cst.c_str()); ImGui::PopTextWrapPos();
+                ImGui::BeginDisabled(CloudIdle());
+                if (ImGui::Button("Stop - the rest stays on this PC")) { g_cloudCancel = true; ImGui::CloseCurrentPopup(); }
+                ImGui::EndDisabled();
+                if (S.cloudUpload) HelpTip("The next upload goes on from where this one stopped");
+                ImGui::EndPopup();
+            }
             ImGui::PopFont();
         }
     }
@@ -5177,7 +5752,7 @@ static void StartResort(const std::string& gameId) {
     std::string label = "your games";
     for (auto& g : G) {
         if (g.recordingsDir.empty() || (!gameId.empty() && g.id != gameId)) continue;
-        jobs.push_back({g.id, U2W(SanitizeFileName(g.name)), fs::path(ExpandEnv(U2W(g.recordingsDir))).wstring(), S.cloudMove ? CloudDirFor(g) : std::wstring(), g.videoDates});
+        jobs.push_back({g.id, U2W(SanitizeFileName(g.name)), fs::path(ExpandEnv(U2W(g.recordingsDir))).wstring(), S.cloudMove && !S.cloudUpload ? CloudDirFor(g) : std::wstring(), g.videoDates});
         if (!gameId.empty()) label = g.name;
     }
     std::thread([jobs, label] {
@@ -6158,6 +6733,7 @@ static bool ReadWholeShared(const fs::path& p, std::string& out, uint64_t maxByt
 #include "extras.inc"
 #include "extras2.inc"
 #include "perf.inc"
+#include "gdrive.inc"
 
 static void SaveAchWorker() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -6837,7 +7413,10 @@ static std::vector<Milestone> ComputeMilestones(const Game& g) {
         streak.progress = std::min(1.0f, best / 7.0f);
     }
     m.push_back(streak);
-    m.push_back({"Beaten", "Archived as beaten", g.archivedAt, g.archivedAt ? 1.0f : 0.0f});
+    {   // beaten: the Beaten date - or, for games archived before Beaten existed, the day they were archived
+        int64_t b = g.beatenAt ? g.beatenAt : g.archivedAt;
+        m.push_back({"Beaten", g.beatenAt ? "Marked as beaten" : "Archived", b, b ? 1.0f : 0.0f});
+    }
     return m;
 }
 
@@ -7041,7 +7620,7 @@ static void DrawHltbPanel(Game& g) {
     };
     if (ImGui::BeginTable("##hltb", 2, ImGuiTableFlags_SizingFixedFit)) {
         ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, Sc(130));
-        ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch, 1.0f);   // a weight of its own: right from the very first frame
         auto row = [&](const char* k) { ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0); ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("%s", k); ImGui::TableSetColumnIndex(1); ImGui::AlignTextToFramePadding(); };
         row("Playtime");
         ImGui::PushFont(F_Bold);
@@ -7052,7 +7631,8 @@ static void DrawHltbPanel(Game& g) {
         if (g.firstPlayed) { ImGui::TextUnformatted(FmtDate(g.firstPlayed, "%d %B %Y").c_str()); }
         else ImGui::TextDisabled("not played yet");
         row("Finish date");
-        if (g.archivedAt) ImGui::TextUnformatted((FmtDate(g.archivedAt, "%d %B %Y") + "   (the day you archived it)").c_str());
+        if (g.beatenAt) ImGui::TextUnformatted((FmtDate(g.beatenAt, "%d %B %Y") + "   (the day you marked it beaten)").c_str());
+        else if (g.archivedAt) ImGui::TextUnformatted((FmtDate(g.archivedAt, "%d %B %Y") + "   (the day you archived it)").c_str());
         else if (g.lastPlayed) ImGui::TextDisabled("%s", ("not finished - last played " + FmtDate(g.lastPlayed, "%d %B %Y")).c_str());
         else ImGui::TextDisabled("-");
         row("Sessions");
@@ -7084,16 +7664,17 @@ static void ExportHltb() {
     for (auto& g : G) {
         // completed = archived; playing = your "Playing" category or played in the last 30 days;
         // backlog = your "Backlog" category or never played; anything else goes to HLTB's custom tab
-        std::string list = g.archivedAt ? "completed"
+        int64_t done = g.beatenAt ? g.beatenAt : g.archivedAt;      // archived before Beaten existed = beaten back then
+        std::string list = done ? "completed"
                          : HasShelf(g, "Playing") || (g.lastPlayed && NowUnix() - g.lastPlayed < 30 * 86400) ? "playing"
                          : HasShelf(g, "Backlog") || g.totalSeconds == 0 ? "backlog" : "custom";
-        std::string fin = g.archivedAt ? FmtDate(g.archivedAt, "%d.%m.%Y") : std::string("00.00.0000");
+        std::string fin = done ? FmtDate(done, "%d.%m.%Y") : std::string("00.00.0000");
         std::string name = g.meta.is_object() && !g.meta.value("name", std::string()).empty() ? g.meta.value("name", std::string()) : g.name;
         for (auto& ch : name) if (ch == '\r' || ch == '\n') ch = ' ';
         imp += list + "," + std::to_string(g.rating) + "," + fin + "," + name + "\r\n";
         int64_t t = g.totalSeconds;
         full += csvq(g.name) + "," + list + "," + (g.rating ? std::to_string(g.rating) : "") + "," + (g.firstPlayed ? FmtDate(g.firstPlayed, "%Y-%m-%d") : "") + "," +
-                (g.archivedAt ? FmtDate(g.archivedAt, "%Y-%m-%d") : "") + "," + Fmt("%lld:%02lld:%02lld", (long long)(t / 3600), (long long)(t % 3600 / 60), (long long)(t % 60)) + "," +
+                (done ? FmtDate(done, "%Y-%m-%d") : "") + "," + Fmt("%lld:%02lld:%02lld", (long long)(t / 3600), (long long)(t % 3600 / 60), (long long)(t % 60)) + "," +
                 std::to_string(t / 3600) + "," + std::to_string(t % 3600 / 60) + "," + std::to_string(g.sessions.size()) + "\r\n";
         n++;
     }
@@ -7151,7 +7732,7 @@ static void DrawGameInfoTab(Game& g) {
     ImGui::PushTextWrapPos(0.0f);                  // wrap inside the table column
     if (ImGui::BeginTable("##facts", 2, ImGuiTableFlags_SizingStretchProp, ImVec2(leftW, 0))) {
         ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, Sc(120));
-        ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch, 1.0f);   // a weight of its own: right from the very first frame
         DetailRow("Title", m.value("name", std::string()));
         DetailRow("Released", m.contains("released") ? FmtDate(m["released"].get<int64_t>(), "%d %B %Y") : std::string(), "(not out yet / unknown)");
         DetailRow("Developer", m.value("developer", std::string()));
@@ -7284,26 +7865,26 @@ static void DrawMetaPick() {
 static float g_mainW = 0;     // width of the page when the sidebar sits on the right
 #include "looks.inc"
 
-static void DrawMain() {
+static void DrawMainInner() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Ink() ? ImVec2(Sc(36), Sc(28)) : ImVec2(Sc(28), Sc(24)));
     ImGui::BeginChild("##main", ImVec2(g_mainW, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::PopStyleVar();
 
     Game* gp = FindGame(g_selectedId);
-    if (gp && (gp->archivedAt != 0) != g_viewArchived) gp = nullptr;      // belongs to the other view
+    if (gp && !InView(*gp)) gp = nullptr;      // belongs to another view
     if (!gp && !G.empty()) { auto v = SortedFiltered(); if (!v.empty()) { gp = v[0]; g_selectedId = gp->id; } }
-    if (!gp && g_viewArchived) {
+    if (!gp && g_view) {
         ImGui::Dummy(ImVec2(0, Sc(40)));
         ImGui::PushFont(F_Title); ImGui::TextUnformatted("Archived games"); ImGui::PopFont();
         ImGui::PushStyleColor(ImGuiCol_Text, V4(S.dim));
         ImGui::PushTextWrapPos(Sc(560));
-        ImGui::TextWrapped("Nothing here yet. When you've beaten a game (or deleted it from your PC), right-click it in the "
-                           "library and choose Archive, or press Archive on its page. It leaves the main list, but its playtime, "
+        ImGui::TextWrapped("Nothing here yet. When you've deleted a game from your PC (or don't have it installed any more), right-click it "
+                           "and choose Archive, or press Archive on its page. It leaves the main list, but its playtime, "
                            "sessions, notes, rating, recordings and save backups all stay here.");
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
         ImGui::Dummy(ImVec2(0, Sc(10)));
-        if (ImGui::Button("Back to library")) ShowView(false);
+        if (ImGui::Button("Back to library")) ShowView(0);
         ImGui::EndChild(); return;
     }
     if (g_showHome && !G.empty()) { DrawLookHome(); ImGui::EndChild(); return; }
@@ -7455,9 +8036,26 @@ static void DrawMain() {
         dl->AddRectFilled(ImVec2(p.x + tw + Sc(12), y - Sc(2)), ImVec2(p.x + tw + Sc(12) + bw * fr, y + Sc(2)), U32(fr >= 1 ? GreenCol() : V4(S.accent)));
         ImGui::PopFont();
     }
+    if (g.beatenAt) {        // the BEATEN mark, with the day
+        ImVec2 at = ImGui::GetCursorScreenPos();
+        float tw = DrawBeatenTag(ImGui::GetWindowDrawList(), at, false, true);
+        ImGui::Dummy(ImVec2(tw, F_Small->FontSize * 1.02f + Sc(6)));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Marked as beaten on %s", FmtDate(g.beatenAt, "%d %B %Y").c_str());
+        ImGui::SameLine(0, Sc(8));
+        ImGui::AlignTextToFramePadding();
+    }
+    if (g.archivedAt && S.oneList) {        // the ARCHIVED mark, with the day
+        ImVec2 at = ImGui::GetCursorScreenPos();
+        float tw = DrawArchivedTag(ImGui::GetWindowDrawList(), at, false, true);
+        ImGui::Dummy(ImVec2(tw, F_Small->FontSize * 1.02f + Sc(6)));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Marked as archived on %s", FmtDate(g.archivedAt, "%d %B %Y").c_str());
+        ImGui::SameLine(0, Sc(8));
+        ImGui::AlignTextToFramePadding();
+    }
     {                         // categories this game is in (kept when it's archived and when it comes back)
         ImGui::PushFont(F_Small);
         for (auto& sh : g.shelves) {
+            if (StatusIndex(sh) >= 0) continue;          // that name comes from the marks now
             ImGui::PushID(sh.c_str());
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Sc(7), Sc(2)));
             ImGui::PushStyleColor(ImGuiCol_Button, V4(S.text, 0.10f));
@@ -7576,7 +8174,7 @@ static void DrawMain() {
             ImGui::EndDisabled();
             HelpTip(("Zip the save folder to \"Save File Of - " + g.name + ".zip\"").c_str());
             ImGui::SameLine(0, Sc(2));
-            if (ImGui::ArrowButton("##bkmore", ImGuiDir_Down)) ImGui::OpenPopup("##bkpop");
+            if (g_design ? ImGui::Button("\xE2\x96\xBC##bkmore") : ImGui::ArrowButton("##bkmore", ImGuiDir_Down)) ImGui::OpenPopup("##bkpop");
         }
         if (g.hasRecordings) {
             ImGui::SameLine();
@@ -7592,12 +8190,20 @@ static void DrawMain() {
             }
         }
         ImGui::SameLine();
+        if (g.beatenAt) {
+            if (ImGui::Button("Unmark beaten")) SetBeaten(g, false);
+            HelpTip(("Marked as beaten on " + FmtDate(g.beatenAt, "%d %B %Y") + ". Click to remove the mark").c_str());
+        } else {
+            if (ImGui::Button("Mark as beaten")) SetBeaten(g, true);
+            HelpTip("Finished it? Puts a BEATEN mark on it - it stays right where it is");
+        }
+        ImGui::SameLine();
         if (g.archivedAt) {
-            if (ImGui::Button("Move to Library")) SetArchived(g, false);
-            HelpTip("Put this game back on the main list");
+            if (ImGui::Button(S.oneList ? "Unarchive" : "Move to Library")) SetArchived(g, false);
+            HelpTip(S.oneList ? "Remove the ARCHIVED mark" : "Put this game back on the main list");
         } else {
             if (ImGui::Button("Archive")) RequestArchive(g);
-            HelpTip("Beaten it, or deleted it from your PC? Moves it to Archived - playtime, notes, recordings and saves are all kept");
+            HelpTip("Deleted it from your PC, or don't have it installed any more? Moves it to Archived - playtime, notes, recordings and saves are all kept");
         }
         ImGui::PopStyleVar();
         if (ImGui::BeginPopup("##bkpop")) {
@@ -7670,7 +8276,7 @@ static void DrawMain() {
             ImGui::Dummy(ImVec2(0, Sc(2)));
             if (ImGui::BeginTable("##details", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
                 ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, Sc(150));
-                ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch, 1.0f);   // a weight of its own: right from the very first frame
                 DetailRow("Executable", g.exe);
                 DetailRow("Launch arguments", g.args, "(none)");
                 DetailRow("Save folder", g.hasSaves ? g.saveDir : std::string(), g.hasSaves ? "(not set)" : "(save management off)");
@@ -8422,22 +9028,122 @@ static void RestartSelf() {
 
 #include "setup.inc"
 
+// ---- Settings: a list of pages on the left (with a search), the page on the right
+enum { PG_GENERAL, PG_LOOKS, PG_LAYOUT, PG_ACH, PG_REC, PG_DRIVE, PG_INFO, PG_BACKUP, PG_REMOVED, PG_COUNT };
+static int g_setPage = PG_GENERAL;
+static char g_setSearch[96] = "";
+struct SetIndexEntry { int page; const char* section; const char* label; const char* words; };
+#include "settings_index.inc"      // made from this file by tools/gen_settings_index.py (build.sh runs it)
+static std::string SettingsPageName(int p) {
+    static const char* n[PG_COUNT] = {"General", "Looks & colours", "Layout", "Achievements & emulators", "Recording", "Google Drive",
+                                      "Game info", "Backups & data", "Removed games"};
+    std::string s = p >= 0 && p < PG_COUNT ? n[p] : "";
+    if (p == PG_REMOVED && !R.empty()) s += " (" + std::to_string(R.size()) + ")";
+    return s;
+}
+static bool SetPage(int p) { return g_setPage == p; }
+static void EndPage() { ImGui::Dummy(ImVec2(0, Sc(10))); }
+// The long grey explanations: shown under the setting, or (default) only when you point at the setting above
+static void Explain(const char* t) {
+    if (S.setExplain) { ImGui::TextDisabled("%s", t); return; }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::BeginTooltip(); ImGui::PushTextWrapPos(Sc(440)); ImGui::TextUnformatted(t); ImGui::PopTextWrapPos(); ImGui::EndTooltip();
+    }
+}
+static bool DrawSettingsNav() {
+    bool changed = false;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("##setsearch", "Search settings...", g_setSearch, sizeof(g_setSearch));
+    ImGui::Dummy(ImVec2(0, Sc(4)));
+    std::string q = LowerU(g_setSearch);
+    while (!q.empty() && q.back() == ' ') q.pop_back();
+    while (!q.empty() && q[0] == ' ') q.erase(0, 1);
+    if (!q.empty()) {
+        int shown = 0;
+        std::set<std::string> seen;
+        for (auto& e : kSetIndex) {
+            std::string hay = LowerU(std::string(e.label) + " " + e.section + " " + SettingsPageName(e.page) + " " + e.words);
+            bool all = true;                              // every word has to be in there
+            for (size_t i = 0; i < q.size();) {
+                size_t sp = q.find(' ', i); if (sp == std::string::npos) sp = q.size();
+                if (sp > i && hay.find(q.substr(i, sp - i)) == std::string::npos) { all = false; break; }
+                i = sp + 1;
+            }
+            if (!all || !seen.insert(std::to_string(e.page) + e.section + e.label).second) continue;
+            if (++shown > 80) break;
+            ImGui::PushID(shown);
+            ImVec2 p0 = ImGui::GetCursorScreenPos();
+            float w = ImGui::GetContentRegionAvail().x;
+            ImGui::PushTextWrapPos(p0.x + w - Sc(4) - ImGui::GetWindowPos().x);
+            float h1 = ImGui::CalcTextSize(e.label, nullptr, false, w - Sc(8)).y;
+            ImGui::PopTextWrapPos();
+            float h = h1 + F_Small->FontSize + Sc(10);
+            if (ImGui::Selectable("##hit", false, 0, ImVec2(w, h))) {
+                g_setPage = e.page; g_setJump = e.section; g_setSearch[0] = 0;
+            }
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddText(nullptr, 0, ImVec2(p0.x + Sc(4), p0.y + Sc(3)), U32(V4(S.text)), e.label, nullptr, w - Sc(8));
+            std::string where = SettingsPageName(e.page);
+            if (e.section[0] && LowerU(e.section) != LowerU(where)) where += "  >  " + Titled(e.section);
+            dl->AddText(F_Small, F_Small->FontSize, ImVec2(p0.x + Sc(4), p0.y + Sc(5) + h1), U32(V4(S.dim)), where.c_str());
+            ImGui::PopID();
+        }
+        if (!shown) ImGui::TextDisabled("Nothing found");
+        return changed;
+    }
+    for (int p = 0; p < PG_COUNT; p++) {
+        ImGui::PushID(p);
+        bool on = g_setPage == p;
+        float h = ImGui::GetFontSize() + Sc(14);
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        if (ImGui::Selectable("##pg", on, 0, ImVec2(0, h))) g_setPage = p;
+        if (on) ImGui::GetWindowDrawList()->AddRectFilled(p0, ImVec2(p0.x + Sc(3), p0.y + h), U32(V4(S.accent)));
+        std::string nm = SettingsPageName(p);
+        ImGui::GetWindowDrawList()->AddText(ImVec2(p0.x + Sc(12), p0.y + (h - ImGui::GetFontSize()) * 0.5f), U32(on ? V4(S.text) : Mix(V4(S.dim), V4(S.text), 0.35f)), nm.c_str());
+        ImGui::PopID();
+    }
+    ImGui::Dummy(ImVec2(0, Sc(10)));
+    ImGui::PushFont(F_Small);
+    if (ImGui::Checkbox("Show the explanations", &S.setExplain)) changed = true;
+    HelpTip("Off: the longer explanations show when you point at a setting");
+    ImGui::PopFont();
+    return changed;
+}
+
 static void DrawSettings() {
     if (g_openSettings) { ImGui::OpenPopup("Settings"); g_openSettings = false; }
-    BeginModalCentered(Sc(640));
-    float tabsW = Sc(44) + ImGui::GetStyle().ScrollbarSize;       // room for every tab name (and a scrollbar), so none get cut off
-    for (const char* t : {"Looks", "Achievements", "Appearance", "Layout", "Behavior", "Recording", "Game info", "Emulators", "Backups", "Removed games (00)", "Data"})
-        tabsW += ImGui::CalcTextSize(t).x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemInnerSpacing.x;
-    float maxW = std::max(tabsW, std::min(Sc(1150), ImGui::GetMainViewport()->Size.x * 0.95f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(Sc(520), tabsW), 0), ImVec2(maxW, ImGui::GetMainViewport()->Size.y * 0.9f));
+    {   // one fixed size: the pages on the left, the chosen page on the right (scrolls by itself)
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowSize(ImVec2(std::min(Sc(1080), vp->Size.x * 0.95f), std::min(Sc(780), vp->Size.y * 0.92f)), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Sc(22), Sc(20)));
     g_settingsVisible = false;
-    if (ImGui::BeginPopupModal("Settings", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Settings", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         g_settingsVisible = true;
         ImGui::PopStyleVar();
         bool changed = false;
-        if (ImGui::BeginTabBar("##settabs")) {
-            if (ImGui::BeginTabItem("Looks")) { TabMark();
+        if (g_settingsGoMeta) { g_setPage = PG_INFO; g_settingsGoMeta = false; g_setSearch[0] = 0; }
+        float footer = ImGui::GetFrameHeight() + Sc(38);
+        ImGui::BeginChild("##setnav", ImVec2(Sc(220), -footer));
+        changed |= DrawSettingsNav();
+        ImGui::EndChild();
+        ImGui::SameLine(0, Sc(10));
+        {   // a hairline between the list and the page
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y), ImVec2(p.x, p.y + ImGui::GetContentRegionAvail().y - footer), U32(Mix(V4(S.bg), V4(S.text), 0.10f)));
+            ImGui::Dummy(ImVec2(Sc(1), 1)); ImGui::SameLine(0, Sc(18));
+        }
+        ImGui::BeginChild(ImGui::GetID((void*)(intptr_t)(9100 + g_setPage)), ImVec2(0, -footer));
+        {
+            ImGui::PushFont(F_Bold);
+            ImGui::TextUnformatted(SettingsPageName(g_setPage).c_str());
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, Sc(2)));
+        }
+        if (true) {
+            if (SetPage(PG_LOOKS)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 SectionLabel("PICK A LOOK");
                 ImGui::PushFont(F_Small);
@@ -8473,9 +9179,25 @@ static void DrawSettings() {
                     ImGui::TextDisabled("Your own colours and fonts are kept - pick Original look to get them back.");
                     ImGui::PopFont();
                 }
-                ImGui::EndTabItem();
+                ImGui::Dummy(ImVec2(0, Sc(6)));
+                SectionLabel("GAME THEMES (BETA)");
+                if (ImGui::Checkbox("Each game's page takes on that game - its colours, from its art", &S.gameThemes)) changed = true;
+                Explain("Open a game and the whole app - sidebar, buttons, menus - turns into that game's colours, worked out from "
+                        "its art on its own. Back in the library, your own colours return. Settings always shows yours.");
+                ImGui::BeginDisabled(!S.gameThemes);
+                ImGui::Indent();
+                if (ImGui::Checkbox("...and its whole design: typefaces, buttons that act like its menus, a background", &S.gameThemeShapes)) changed = true;
+                HelpTip("Resident Evil, Elden Ring / Bloodborne, Spider-Man, Fortnite, Valorant, Counter-Strike, DOOM, Marvel, Red Dead, "
+                        "Minecraft, Final Fantasy, Factorio, pixel-art games, 007, Phantom Blade... each get a design of their own. "
+                        "Other games get one from what kind of game they are, in their own colours. Off: just the colours.");
+                ImGui::Unindent();
+                ImGui::EndDisabled();
+                ImGui::PushFont(F_Small);
+                ImGui::TextDisabled("For one game: right-click it > Game theme - turn it off, or give it any of the designs.");
+                ImGui::PopFont();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Achievements")) { TabMark();
+            if (SetPage(PG_ACH)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 SectionLabel("POPUP WHILE YOU PLAY");
                 if (ImGui::Checkbox("Show a popup in the corner of the screen when you unlock an achievement", &S.popupOn)) changed = true;
@@ -8529,21 +9251,21 @@ static void DrawSettings() {
                     S.popupOn = was;
                 }
                 ImGui::PushFont(F_Small); ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Sc(560));
-                ImGui::TextDisabled("The popup shows over games in windowed or borderless mode - how almost every modern game runs. "
+                Explain("The popup shows over games in windowed or borderless mode - how almost every modern game runs. "
                                     "Games in old-style exclusive fullscreen draw over everything, so there you get the tray notification instead.");
                 ImGui::PopTextWrapPos(); ImGui::PopFont();
                 ImGui::Dummy(ImVec2(0, Sc(8)));
                 SectionLabel("WHERE THEY COME FROM");
                 ImGui::PushFont(F_Small); ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Sc(560));
-                ImGui::TextDisabled("ANTI OCD never reads Steam's achievement files - real Steam games show theirs in Steam. "
+                Explain("ANTI OCD never reads Steam's achievement files - real Steam games show theirs in Steam. "
                                     "For a game running through RUNE, CODEX, GSE or Goldberg, once you've set its save folder, ANTI OCD reads "
                                     "the achievement record the emulator keeps, every second while you play. Names, pictures and how rare each "
                                     "one is come from Steam's public achievement page (no account involved), saved once so it works offline. "
                                     "Other games: your own save-file achievements.");
                 ImGui::PopTextWrapPos(); ImGui::PopFont();
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Appearance")) { TabMark();
+            if (SetPage(PG_LOOKS)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 if (S.look != LOOK_ORIGINAL) {
                     ImGui::TextColored(V4(S.accent), "You're using the %s look.", kLooks[S.look].name);
@@ -8666,7 +9388,16 @@ static void DrawSettings() {
                 if (!ImGui::IsItemActive()) pendingScale = S.uiScale;
                 ImGui::SetNextItemWidth(Sc(260));
                 if (ImGui::SliderFloat("Corner roundness", &S.rounding, 0.0f, 18.0f, "%.0f")) { g_styleDirty = true; changed = true; }
+                changed |= ImGui::Checkbox("Slim game list like Steam - more games fit", &S.slimList);
+                changed |= ImGui::Checkbox("Beaten / archived as small icons in the list (a tick, a bin)", &S.markIcons);
+                ImGui::TextDisabled("Show in the list (also under the \"14 games\" button above the list):");
+                ImGui::SameLine(); changed |= ImGui::Checkbox("Beaten games##sb", &S.showBeaten);
+                ImGui::SameLine(); ImGui::BeginDisabled(!S.oneList); changed |= ImGui::Checkbox("Archived games##sa", &S.showArchived); ImGui::EndDisabled();
+                HelpTip("Off: the BEATEN and ARCHIVED words, like on the covers");
+                HelpTip("Thin rows: a small icon, the name and the marks. Hover a game for its playtime. Off: the bigger rows");
+                ImGui::BeginDisabled(S.slimList);
                 changed |= ImGui::Checkbox("Compact game list", &S.compactList);
+                ImGui::EndDisabled();
                 if (ImGui::Checkbox("Show game icons", &S.showIcons)) { changed = true; for (auto& g : G) g.iconTried = false; }
                 ImGui::Dummy(ImVec2(0, Sc(6)));
                 SectionLabel("THEME FILE");
@@ -8701,9 +9432,9 @@ static void DrawSettings() {
                     }
                 }
                 ImGui::EndDisabled();
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Layout")) { TabMark();
+            if (SetPage(PG_LAYOUT)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 SectionLabel("LIBRARY");
                 if (ImGui::Checkbox("Open on the cover wall (instead of the last game's page)", &S.gridView)) { g_showHome = S.gridView; changed = true; }
@@ -8712,6 +9443,19 @@ static void DrawSettings() {
                 if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
                 ImGui::Dummy(ImVec2(0, Sc(6)));
                 SectionLabel("SIDEBAR");
+                if (ImGui::Checkbox("One list - archived games stay in it, with an ARCHIVED mark", &S.oneList)) { g_view = 0; changed = true; }
+                HelpTip("Off: separate Library and Archived lists, like before");
+                changed |= ImGui::Checkbox("Sort the list like Steam (A-Z)", &S.steamList);
+                HelpTip("Off: pick the order yourself (last played, most played...) - running games and favourites go first");
+                ImGui::BeginDisabled(!S.steamList); ImGui::Indent();
+                changed |= ImGui::Checkbox(S.statusCats ? "In groups you can fold: FAVORITES, PLAYING, your categories, ALL GAMES"
+                                                        : "In groups you can fold: FAVORITES, your categories, UNCATEGORIZED", &S.steamGroups);
+                HelpTip("Like Steam's left list: click a group's name to fold it. A game in two groups shows in both");
+                ImGui::Unindent(); ImGui::EndDisabled();
+                changed |= ImGui::Checkbox("A Playing category, from the marks - and ALL GAMES: beaten first, then archived", &S.statusCats);
+                HelpTip("A game without the BEATEN or ARCHIVED mark is Playing. Beaten and archived stay just marks on the game.\n"
+                        "Your own categories called Playing, Beaten or Archived are hidden while this is on - they come back when you turn it off");
+                ImGui::Dummy(ImVec2(0, Sc(4)));
                 {
                     bool autoW = S.sidebarW <= 0;
                     if (ImGui::Checkbox("Automatic width", &autoW)) { S.sidebarW = autoW ? 0.0f : 300.0f; changed = true; }
@@ -8767,9 +9511,9 @@ static void DrawSettings() {
                         if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
                     }
                 }
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Behavior")) { TabMark();
+            if (SetPage(PG_GENERAL)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 if (ImGui::Button("Show the first-start guide again")) { ImGui::CloseCurrentPopup(); g_openSetup = true; }
                 HelpTip("The short setup from the first start: used ANTI OCD before?, look, recording, everyday options, your first game");
@@ -8784,12 +9528,12 @@ static void DrawSettings() {
                 ImGui::PushFont(F_Small);
                 ImGui::Indent();
                 ImGui::PushTextWrapPos(Sc(580));
-                ImGui::TextDisabled("Playtime for games you open directly from their .exe is only counted while ANTI OCD is running. "
+                Explain("Playtime for games you open directly from their .exe is only counted while ANTI OCD is running. "
                                     "Keeping it in the tray means nothing is missed.");
                 ImGui::PopTextWrapPos();
                 ImGui::Unindent();
                 ImGui::PopFont();
-                if (ImGui::Checkbox("Start with Windows", &S.startWithWindows)) { SetStartWithWindows(S.startWithWindows); changed = true; }
+                if (ImGui::Checkbox("Start with Windows", &S.startWithWindows)) { SetStartWithWindows(S.startWithWindows); if (S.startLnk) { SetStartupShortcut(false); S.startLnk = false; } changed = true; }
                 if (S.startWithWindows) {
                     ImGui::Indent(Sc(28));
                     {
@@ -8808,15 +9552,17 @@ static void DrawSettings() {
                                 "Each start from Windows is noted in startup.log in the data folder.");
                     }
                     changed |= ImGui::Checkbox("Open the window too (otherwise it waits in the tray, by the clock)", &S.startShow);
-                    ImGui::PushFont(F_Small); ImGui::TextDisabled("Windows can switch startup apps off in Task Manager > Startup apps - if it doesn't start, look there."); ImGui::PopFont();
+                    ImGui::PushFont(F_Small); Explain("Windows can switch startup apps off in Task Manager > Startup apps - if it doesn't start, look there."); ImGui::PopFont();
                     ImGui::Unindent(Sc(28));
                 }
+                changed |= ImGui::Checkbox("Use less graphics power when you're not touching ANTI OCD", &S.idleSaver);
+                HelpTip("After a second and a half without mouse, keyboard or controller it redraws about 25 times a second\ninstead of at your monitor's full speed. It's back at full speed the moment you move");
                 changed |= ImGui::Checkbox("Hide launcher when a game starts", &S.minimizeOnLaunch);
                 changed |= ImGui::Checkbox("Remind me to start recording before a game launches", &S.recordReminder);
                 ImGui::PushFont(F_Small);
                 ImGui::Indent();
                 ImGui::PushTextWrapPos(Sc(580));
-                ImGui::TextDisabled("Shown when you press Play. Games opened straight from their .exe can't be paused, so you get a "
+                Explain("Shown when you press Play. Games opened straight from their .exe can't be paused, so you get a "
                                     "notification instead - or right-click a game > Create desktop shortcut to always get the reminder first. "
                                     "You can also turn it off per game in Edit.");
                 ImGui::PopTextWrapPos();
@@ -8830,7 +9576,7 @@ static void DrawSettings() {
                 ImGui::EndDisabled();
                 HotkeyTaken(S.pauseHotkey, g_pauseHkOk, S.pauseHkMods, S.pauseHkVk);
                 ImGui::PushFont(F_Small); ImGui::Indent(); ImGui::PushTextWrapPos(Sc(580));
-                ImGui::TextDisabled("For games without a pause button. Press it again to carry on. Online games and games with anti-cheat may "
+                Explain("For games without a pause button. Press it again to carry on. Online games and games with anti-cheat may "
                                     "disconnect or not like it - use it for single-player.");
                 ImGui::PopTextWrapPos(); ImGui::Unindent(); ImGui::PopFont();
                 if (ImGui::Checkbox("Screenshot hotkey:", &S.shotHotkey)) { changed = true; RegisterRecHotkey(g_hwnd); }
@@ -8857,12 +9603,18 @@ static void DrawSettings() {
                 changed |= ImGui::Checkbox("Use a controller to move around ANTI OCD (D-pad, A to choose, B to go back)", &S.controller);
                 ImGui::BeginDisabled(!S.controller); ImGui::Indent();
                 changed |= ImGui::Checkbox("Back + Start on the controller brings ANTI OCD to the front", &S.controllerFront);
-                ImGui::PushFont(F_Small); ImGui::TextDisabled("Pick the Console look (Settings > Looks) for a TV / couch layout: A plays, Y opens the page, X picks a random game, LB/RB jump."); ImGui::PopFont();
+                ImGui::PushFont(F_Small); Explain("Pick the Console look (Settings > Looks) for a TV / couch layout: A plays, Y opens the page, X picks a random game, LB/RB jump."); ImGui::PopFont();
                 ImGui::Unindent(); ImGui::EndDisabled();
                 changed |= ImGui::Checkbox("Switch screen mode / HDR for games that ask for it (in their Edit window)", &S.displayOn);
                 changed |= ImGui::Checkbox("Measure performance while you play (each game's Performance tab)", &S.perfTrack);
                 ImGui::BeginDisabled(!S.perfTrack); ImGui::Indent();
                 changed |= ImGui::Checkbox("Including FPS and frame times", &S.fpsTrack);
+                ImGui::BeginDisabled(!S.fpsTrack); ImGui::Indent();
+                changed |= ImGui::Checkbox("Only while the game is in front", &S.perfFgOnly);
+                HelpTip("Many games drop to ~10 FPS when you alt-tab, and launchers draw slowly in the background - counting those\n"
+                        "makes the averages and lows look much worse than your actual play. With this on, only frames from the game's\n"
+                        "window while it's in front are counted.");
+                ImGui::Unindent(); ImGui::EndDisabled();
                 PerfStatusLine();
                 changed |= ImGui::Checkbox("Show an FPS counter in a corner while playing", &S.fpsOverlay);
                 if (S.fpsOverlay) {
@@ -8870,7 +9622,7 @@ static void DrawSettings() {
                     static const char* corners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
                     ImGui::SetNextItemWidth(Sc(150)); changed |= ImGui::Combo("##fpscorner", &S.fpsOverlayCorner, corners, 4);
                     ImGui::SameLine(); changed |= ImGui::Checkbox("with frame time and GPU", &S.fpsOverlayDetail);
-                    ImGui::PushFont(F_Small); ImGui::TextDisabled("Shows over windowed and borderless games (not exclusive fullscreen). Never shows up in recordings or screenshots."); ImGui::PopFont();
+                    ImGui::PushFont(F_Small); Explain("Shows over windowed and borderless games (not exclusive fullscreen). Never shows up in recordings or screenshots."); ImGui::PopFont();
                     ImGui::Unindent();
                 }
                 ImGui::Unindent(); ImGui::EndDisabled();
@@ -8907,19 +9659,19 @@ static void DrawSettings() {
                     }
                     ImGui::PushFont(F_Small);
                     ImGui::PushTextWrapPos(Sc(580));
-                    ImGui::TextDisabled("Some games close and reopen themselves (launchers, shader compiling, applying settings, crashes). "
+                    Explain("Some games close and reopen themselves (launchers, shader compiling, applying settings, crashes). "
                                         "If a game is back within this time it stays one session; the gap isn't counted as playtime.");
                     ImGui::PopTextWrapPos();
                     ImGui::PopFont();
                 }
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Recording")) { TabMark();
+            if (SetPage(PG_REC)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 changed |= ImGui::Checkbox("Record games automatically", &S.obsEnabled);
                 ImGui::PushFont(F_Small);
                 ImGui::PushTextWrapPos(Sc(590));
-                ImGui::TextDisabled("When a game with \"Record automatically\" starts, recording starts into that game's recordings "
+                Explain("When a game with \"Record automatically\" starts, recording starts into that game's recordings "
                                     "folder; when the game closes it stops (short restarts are paused, not split).");
                 ImGui::PopTextWrapPos();
                 ImGui::PopFont();
@@ -8951,7 +9703,7 @@ static void DrawSettings() {
                 }
                 ImGui::PushFont(F_Small);
                 ImGui::PushTextWrapPos(Sc(590));
-                ImGui::TextDisabled("While recording, the tray icon turns into a red dot (right-click it to stop) and a red bar with a Stop button "
+                Explain("While recording, the tray icon turns into a red dot (right-click it to stop) and a red bar with a Stop button "
                                     "sits at the top of ANTI OCD. A stopped recording stays stopped until the game closes or you record again.");
                 ImGui::PopTextWrapPos();
                 ImGui::PopFont();
@@ -8959,7 +9711,7 @@ static void DrawSettings() {
                 if (S.recBackend == 1) {
                     ImGui::PushFont(F_Small);
                     ImGui::PushTextWrapPos(Sc(590));
-                    ImGui::TextDisabled("ANTI OCD records by itself - no OBS needed. It records the game's own window (on any monitor, "
+                    Explain("ANTI OCD records by itself - no OBS needed. It records the game's own window (on any monitor, "
                                         "even behind other windows; nothing else on your screen gets in), with only the game's own sound "
                                         "(Discord, music and notifications stay out) plus your microphone, using your graphics card's "
                                         "video encoder. Needs Windows 10 (2004) or newer.");
@@ -9122,7 +9874,7 @@ static void DrawSettings() {
                     ImGui::PushFont(F_Small);
                     ImGui::PushTextWrapPos(Sc(590));
                     if (!ts.empty()) ImGui::TextWrapped("%s", ts.c_str());
-                    ImGui::TextDisabled("The test records ANTI OCD's own window - captured exactly the way a game's window is - with every "
+                    Explain("The test records ANTI OCD's own window - captured exactly the way a game's window is - with every "
                                         "sound except ANTI OCD's own (there's no game to pick out), and shows the file when it's done. Move "
                                         "the window or open a menu while it runs to see it follow. Every recording writes what happened to recorder.log.");
                     ImGui::PopTextWrapPos();
@@ -9132,7 +9884,7 @@ static void DrawSettings() {
                 ImGui::PushTextWrapPos(Sc(590));
                 ImGui::TextDisabled("OBS's own recording folder is put back after each recording.");
                 ImGui::Dummy(ImVec2(0, Sc(2)));
-                ImGui::TextDisabled("Setup: in OBS open Tools > WebSocket Server Settings, tick \"Enable WebSocket server\", "
+                Explain("Setup: in OBS open Tools > WebSocket Server Settings, tick \"Enable WebSocket server\", "
                                     "then click \"Show Connect Info\" and copy the port and password here.");
                 ImGui::PopTextWrapPos();
                 ImGui::PopFont();
@@ -9166,7 +9918,7 @@ static void DrawSettings() {
                 changed |= ImGui::Checkbox("Mute all other audio while recording (Desktop Audio, Mic...)", &S.obsMuteOthers);
                 ImGui::PushFont(F_Small);
                 ImGui::PushTextWrapPos(Sc(590));
-                ImGui::TextDisabled("Your whole screen, with the game's sound only. Audio is put back the way it was when the recording "
+                Explain("Your whole screen, with the game's sound only. Audio is put back the way it was when the recording "
                                     "stops. Before every recording ANTI OCD makes sure OBS's Display Capture shows a monitor that's "
                                     "actually connected and fills the video, and while you play it checks the picture isn't black.");
                 ImGui::PopTextWrapPos();
@@ -9176,51 +9928,135 @@ static void DrawSettings() {
                 SectionLabel("FILE NAMES");
                 changed |= ImGui::Checkbox("Name recordings \"Game - date time\"", &S.renameRecordings);
                 ImGui::PushFont(F_Small);
-                ImGui::TextDisabled("Example: Phantom Blade Zero - 2026-12-03 22-14.mp4 (when the recording started) - every name is unique");
+                Explain("Example: Phantom Blade Zero - 2026-12-03 22-14.mp4 (when the recording started) - every name is unique");
                 ImGui::PopFont();
                 if (ImGui::Button("Rename old videos to their date")) RenumberAllRecordings();
                 HelpTip("Every game: older \"Part N\" videos get date names too - on this PC and in Google Drive");
                 ImGui::Dummy(ImVec2(0, Sc(6)));
-                SectionLabel("GOOGLE DRIVE");
+                EndPage();
+            }
+            if (SetPage(PG_DRIVE)) {
                 changed |= ImGui::Checkbox("Use Google Drive for recordings", &S.cloudMove);
+                ImGui::BeginDisabled(!S.cloudMove);
+                ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("How they get there:"); ImGui::SameLine();
+                { int how = S.cloudUpload ? 1 : 0;
+                  bool hc = ImGui::RadioButton("Google Drive for desktop (its folder)", &how, 0); ImGui::SameLine();
+                  hc |= ImGui::RadioButton("Upload straight to Drive", &how, 1);
+                  HelpTip("Drive for desktop (stream mode) first copies each video into its cache on this PC - a second full write on your SSD.\n"
+                          "Uploading straight to Drive only reads the video: no Drive app needed, no extra copy.");
+                  if (hc) { S.cloudUpload = how == 1; changed = true; } }
+                ImGui::EndDisabled();
                 ImGui::PushFont(F_Small);
                 ImGui::PushTextWrapPos(Sc(590));
-                ImGui::TextDisabled("Recordings always stay on this PC. Nothing goes to Drive until you press \"Move all local videos to "
-                                    "Google Drive\" (here, or at the bottom of the game list) - then each video is moved to "
-                                    "<Drive folder>\\<game>, Drive uploads it and frees the space here. If Google Drive for desktop isn't "
-                                    "running, ANTI OCD starts it first. The Recordings tab also shows the videos already in Drive.");
+                if (!S.cloudUpload)
+                    Explain("Recordings always stay on this PC. Nothing goes to Drive until you press \"Move all local videos to "
+                                        "Google Drive\" (here, or at the bottom of the game list) - then each video is moved to "
+                                        "<Drive folder>\\<game>, Drive uploads it and frees the space here. If Google Drive for desktop isn't "
+                                        "running, ANTI OCD starts it first. The Recordings tab also shows the videos already in Drive.");
+                else
+                    Explain("Recordings always stay on this PC until you press \"Move all local videos to Google Drive\" (here, or at the "
+                                        "bottom of the game list). Then ANTI OCD uploads them one at a time to My Drive\\<folder>\\<game> - the video is only "
+                                        "read, nothing is copied on this PC. A dropped connection continues where it stopped. Only when Drive's "
+                                        "checksum matches this PC's does the video here go away.");
                 ImGui::PopTextWrapPos();
                 ImGui::PopFont();
-                ImGui::PushItemWidth(-FLT_MIN);
-                std::wstring cdet = DetectGoogleDriveCached();
-                std::string chint = cdet.empty() ? std::string("Google Drive not found - install Drive for desktop, or choose a folder")
-                                                 : "Auto-detected: " + W2U(cdet);
-                changed |= PathField("##clouddir", chint.c_str(), &S.cloudDir, true, L"Choose the Google Drive folder for recordings");
-                ImGui::PopItemWidth();
-                std::wstring cbase = CloudBase();
+                if (!S.cloudUpload) {
+                    ImGui::PushItemWidth(-FLT_MIN);
+                    std::wstring cdet = DetectGoogleDriveCached();
+                    std::string chint = cdet.empty() ? std::string("Google Drive not found - install Drive for desktop, or choose a folder")
+                                                     : "Auto-detected: " + W2U(cdet);
+                    changed |= PathField("##clouddir", chint.c_str(), &S.cloudDir, true, L"Choose the Google Drive folder for recordings");
+                    ImGui::PopItemWidth();
+                } else {
+                    if (ImGui::Checkbox("Use my existing Drive folder (the one Drive for desktop used)", &S.gdFull)) changed = true;
+                    HelpTip("On: uploads go into the same game folders as before, e.g. My Drive\\ANTI OCD\\<game>. Google then asks to let ANTI OCD see and\n"
+                            "change your whole Drive (it only ever touches that folder).\n"
+                            "Off: ANTI OCD may only see the files it made itself, so it uses a folder of its own (ANTI OCD Recordings).");
+                    ImGui::PushItemWidth(Sc(380));
+                    changed |= ImGui::InputTextWithHint("Client ID##gdid", "xxxx.apps.googleusercontent.com", &S.gdClientId);
+                    changed |= ImGui::InputTextWithHint("Client secret##gdsec", "stored encrypted on this PC", &S.gdSecret, ImGuiInputTextFlags_Password);
+                    ImGui::PopItemWidth();
+                    if (g_gdSigningIn) {
+                        ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("Waiting for you to finish signing in, in the browser...");
+                        ImGui::SameLine(); if (ImGui::Button("Cancel##gdcancel")) g_gdCancelSignIn = true;
+                    } else if (!S.gdRefresh.empty() && S.gdFull && !S.gdSignedFull) {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(V4(S.accent), "Sign in again so ANTI OCD can use your existing folder");
+                        ImGui::SameLine(); if (AccentButton("Sign in again##gdre")) GdStartSignIn();
+                    } else if (GdSignedIn()) {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(GreenCol(), "Signed in%s%s", S.gdEmail.empty() ? "" : " as ", S.gdEmail.c_str());
+                        ImGui::SameLine(); if (ImGui::Button("Sign out##gdout")) GdSignOut();
+                        HelpTip("Forgets the sign-in on this PC and tells Google to remove it");
+                    } else {
+                        ImGui::BeginDisabled(S.gdClientId.empty() || S.gdSecret.empty());
+                        if (AccentButton("Sign in with Google##gdin")) GdStartSignIn();
+                        ImGui::EndDisabled();
+                        if (S.gdClientId.empty() || S.gdSecret.empty()) HelpTip("Fill in the Client ID and secret first - see \"How to get them\" below");
+                    }
+                    ImGui::PushItemWidth(Sc(260));
+                    if (S.gdFull) changed |= ImGui::InputTextWithHint("Folder in My Drive##gdfolderfull", W2U(GdFolderPath()).c_str(), &S.gdFolderFull);
+                    else changed |= ImGui::InputTextWithHint("Folder in My Drive##gdfolder", "ANTI OCD Recordings", &S.gdFolder);
+                    HelpTip("A folder inside another works too: Videos\\ANTI OCD");
+                    static const char* afters[] = {"goes to the Recycle Bin", "is deleted (frees the space right away)"};
+                    changed |= ImGui::Combo("After a checked upload, the video on this PC##gdafter", &S.gdAfter, afters, 2);
+                    changed |= ImGui::Checkbox("Pause uploads while a game is running", &S.gdPauseInGame);
+                    HelpTip("Keeps your connection free for the game. The upload goes on by itself when you close it");
+                    ImGui::PopItemWidth();
+                    std::string rootId; { std::lock_guard<std::mutex> lk(g_gdMx); rootId = g_gdRootId; }
+                    if (!rootId.empty()) {
+                        if (ImGui::SmallButton("Open the folder in Google Drive")) ShellExecuteW(nullptr, L"open", U2W("https://drive.google.com/drive/folders/" + rootId).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                    if (ImGui::TreeNode("How to get the Client ID and secret (once, about 5 minutes)")) {
+                        ImGui::PushFont(F_Small);
+                        ImGui::PushTextWrapPos(Sc(600));
+                        ImGui::TextWrapped("1.  Open Google Cloud Console and sign in with the Google account whose Drive you want. "
+                                           "Make a new project (project picker at the top > New project, any name, e.g. ANTI OCD).");
+                        ImGui::TextWrapped("2.  APIs & Services > Library > search \"Google Drive API\" > Enable.");
+                        ImGui::TextWrapped("3.  Google Auth Platform > Get started: app name ANTI OCD, your email, Audience: External, "
+                                           "contact email, agree > Create.");
+                        ImGui::TextWrapped("4.  Audience > Test users > Add users > your own Gmail address > Save.");
+                        ImGui::TextWrapped("5.  Clients > Create client > Application type: Desktop app > Create. Copy the Client ID and "
+                                           "Client secret into the boxes above.");
+                        ImGui::TextWrapped("6.  Press \"Sign in with Google\". Google says it hasn't verified this app - it's your own app, "
+                                           "so press Continue, then allow access to the files ANTI OCD makes.");
+                        Explain("While the app is in \"Testing\", Google asks you to sign in again every 7 days. ANTI OCD opens the "
+                                            "sign-in page by itself when that's needed (a click in the browser), then carries on uploading.");
+                        ImGui::PopTextWrapPos();
+                        ImGui::PopFont();
+                        if (ImGui::SmallButton("Open Google Cloud Console"))
+                            ShellExecuteW(nullptr, L"open", L"https://console.cloud.google.com/apis/library/drive.googleapis.com", nullptr, nullptr, SW_SHOWNORMAL);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Open Google Auth Platform"))
+                            ShellExecuteW(nullptr, L"open", L"https://console.cloud.google.com/auth/overview", nullptr, nullptr, SW_SHOWNORMAL);
+                        ImGui::TreePop();
+                    }
+                }
+                std::wstring cbase = S.cloudUpload ? (GdSignedIn() ? L"My Drive\\" + GdFolderPath() : std::wstring()) : CloudBase();
                 ImGui::BeginDisabled(cbase.empty());
                 ImGui::EndDisabled();
+                changed |= ImGui::Checkbox("If closing ANTI OCD cuts it off, go on at the next start", &S.cloudResume);
+                HelpTip("Only with the videos that were already on their way. An upload goes on from where it stopped");
                 ImGui::BeginDisabled(!S.cloudMove || !CloudIdle() || g_driveWaitUntil);
                 if (ImGui::Button(Fmt("MOVE ALL LOCAL VIDEOS TO GOOGLE DRIVE (%d)###mvall", CountLocalVideos()).c_str())) StartMoveToDrive("");
                 ImGui::EndDisabled();
                 ImGui::SameLine();
                 std::string cst; { std::lock_guard<std::mutex> lk(g_cloudMx); cst = g_cloudStatus; }
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", cst.empty() ? (cbase.empty() ? "No Drive folder" : ("-> " + W2U(cbase)).c_str()) : cst.c_str());
-                ImGui::EndTabItem();
+                ImGui::TextDisabled("%s", cst.empty() ? (cbase.empty() ? (S.cloudUpload ? "Not signed in" : "No Drive folder") : ("-> " + W2U(cbase)).c_str()) : cst.c_str());
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Game info", nullptr, g_settingsGoMeta ? ImGuiTabItemFlags_SetSelected : 0)) { TabMark();
-                g_settingsGoMeta = false;
+            if (SetPage(PG_INFO)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 ImGui::PushTextWrapPos(Sc(590));
                 SectionLabel("IGDB - FREE GAME DATABASE");
                 ImGui::PushFont(F_Small);
-                ImGui::TextDisabled("Cover art, banners, release date, developer, genres, ratings, description and time-to-beat come "
+                Explain("Cover art, banners, release date, developer, genres, ratings, description and time-to-beat come "
                                     "from IGDB (run by Twitch). The key is free:");
                 ImGui::TextDisabled("1. Open the Twitch developer console and log in (it may ask you to turn on two-factor).");
-                ImGui::TextDisabled("2. Register Your Application: any name, OAuth Redirect URL  http://localhost , "
+                Explain("2. Register Your Application: any name, OAuth Redirect URL  http://localhost , "
                                     "Category  Application Integration , Client Type  Confidential .");
-                ImGui::TextDisabled("3. Open it with Manage: copy the Client ID, press New Secret and copy the secret into the boxes below.");
+                Explain("3. Open it with Manage: copy the Client ID, press New Secret and copy the secret into the boxes below.");
                 ImGui::PopFont();
                 if (ImGui::Button("Open Twitch developer console")) OpenInExplorer(L"https://dev.twitch.tv/console/apps");
                 bool keys = false;
@@ -9231,7 +10067,7 @@ static void DrawSettings() {
                 ImGui::Dummy(ImVec2(0, Sc(8)));
                 SectionLabel("STEAMGRIDDB - NICER ART (OPTIONAL)");
                 ImGui::PushFont(F_Small);
-                ImGui::TextDisabled("Community-made covers and banners, usually better looking than IGDB's. Log in at steamgriddb.com "
+                Explain("Community-made covers and banners, usually better looking than IGDB's. Log in at steamgriddb.com "
                                     "(with Steam), then Preferences > API > copy the key.");
                 ImGui::PopFont();
                 if (ImGui::Button("Open SteamGridDB API page")) OpenInExplorer(L"https://www.steamgriddb.com/profile/preferences/api");
@@ -9274,14 +10110,14 @@ static void DrawSettings() {
                 ImGui::TextDisabled("%d of %d games have info. New games are looked up automatically when you add them.", have, (int)G.size());
                 ImGui::PopFont();
                 ImGui::PopTextWrapPos();
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Emulators")) { TabMark();
+            if (SetPage(PG_ACH)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 DrawEmulatorsTab(changed);
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Backups")) { TabMark();
+            if (SetPage(PG_BACKUP)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 SectionLabel("WHERE BACKUP ZIPS ARE SAVED");
                 ImGui::PushItemWidth(-FLT_MIN);
@@ -9334,16 +10170,16 @@ static void DrawSettings() {
                 HelpTip("Restored from Archived or Removed games, reinstalled, or added on a new PC whose backups folder (e.g. Google Drive) has its saves. Only asks if the backup has saves this PC doesn't.");
                 changed |= ImGui::Checkbox("Before playing, check whether the newest backup has newer saves than this PC", &S.conflictCheck);
                 ImGui::PushFont(F_Small); ImGui::Indent(); ImGui::PushTextWrapPos(Sc(580));
-                ImGui::TextDisabled("Useful when the backups folder is on Google Drive and you play on more than one PC: you're asked "
+                Explain("Useful when the backups folder is on Google Drive and you play on more than one PC: you're asked "
                                     "whether to restore the newer saves first.");
                 ImGui::PopTextWrapPos(); ImGui::Unindent(); ImGui::PopFont();
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem(R.empty() ? "Removed games###rem" : ("Removed games (" + std::to_string(R.size()) + ")###rem").c_str())) { TabMark();
+            if (SetPage(PG_REMOVED)) {
                 DrawRemovedTab();
-                ImGui::EndTabItem();
+                EndPage();
             }
-            if (ImGui::BeginTabItem("Data")) { TabMark();
+            if (SetPage(PG_BACKUP)) {
                 ImGui::Dummy(ImVec2(0, Sc(4)));
                 ImGui::TextDisabled("Library, notes and settings are stored in:");
                 std::string dd = W2U(DataDir().wstring());
@@ -9357,7 +10193,7 @@ static void DrawSettings() {
                 SectionLabel("HOWLONGTOBEAT");
                 ImGui::PushFont(F_Small);
                 ImGui::PushTextWrapPos(Sc(590));
-                ImGui::TextDisabled("Each game's Info tab shows exactly what to submit (playtime, start and finish dates). To set up many games at once: "
+                Explain("Each game's Info tab shows exactly what to submit (playtime, start and finish dates). To set up many games at once: "
                                     "export a list for the community \"HLTB Bulk Import\" browser script (sets lists - completed / playing / backlog - "
                                     "ratings and finish dates; it can't send playtimes). A second file lists every exact playtime.");
                 ImGui::PopTextWrapPos();
@@ -9370,7 +10206,7 @@ static void DrawSettings() {
                 SectionLabel("BACK UP ANTI OCD");
                 ImGui::PushFont(F_Small);
                 ImGui::PushTextWrapPos(Sc(590));
-                ImGui::TextDisabled("Everything ANTI OCD knows - every game (archived and removed too), playtime, sessions, notes, "
+                Explain("Everything ANTI OCD knows - every game (archived and removed too), playtime, sessions, notes, "
                                     "ratings - plus your settings, in one small .zip.");
                 ImGui::PopTextWrapPos();
                 ImGui::PopFont();
@@ -9383,7 +10219,7 @@ static void DrawSettings() {
                 }
                 ImGui::PopItemWidth();
                 ImGui::PushFont(F_Small);
-                ImGui::TextDisabled("Leave empty for the default. Older backups stay where they are - move them over yourself if you like.");
+                Explain("Leave empty for the default. Older backups stay where they are - move them over yourself if you like.");
                 ImGui::PopFont();
                 bool driveOk = !DriveBackupDir().empty();
                 ImGui::BeginDisabled(!driveOk);
@@ -9423,13 +10259,13 @@ static void DrawSettings() {
                 }
                 ImGui::Dummy(ImVec2(0, Sc(6)));
                 ImGui::PushTextWrapPos(Sc(580));
-                ImGui::TextDisabled("Tip: to make ANTI OCD portable (e.g. on a USB drive), create an empty file called portable.txt next to ANTI OCD.exe "
+                Explain("Tip: to make ANTI OCD portable (e.g. on a USB drive), create an empty file called portable.txt next to ANTI OCD.exe "
                                     "- data will then be kept in a \"data\" folder beside it.");
                 ImGui::PopTextWrapPos();
-                ImGui::EndTabItem();
+                EndPage();
             }
-            ImGui::EndTabBar();
         }
+        ImGui::EndChild();
         if (changed) SaveSettings();
         ImGui::Dummy(ImVec2(0, Sc(8)));
         ImGui::Separator();
@@ -9745,29 +10581,83 @@ static void DrawReinstallPrompt() {
     ImGui::EndPopup();
 }
 
-// Each game page borrows its cover's colour (Settings > Appearance). The colour glides over
-// instead of jumping; your own accent is what gets saved, and Settings always shows yours.
+// Game themes (beta): a game's page takes on that game - its colours from its art, and (from what kind of game it is)
+// button shapes to match. Without a game theme, the page can still borrow the cover's colour (Settings > Looks).
+// The colours glide over instead of jumping; yours are what gets saved, and Settings always shows yours.
+// The game's colours glide in a palette of their own (g_pal); only the game page uses it (DrawMain),
+// the list on the left and every window keep your own look.
+static float g_pal[6][3];                 // accent, bg, panel, panel2, text, dim - what the game page shows now
+static bool  g_palInit = false, g_palActive = false, g_palMoving = false;
+static DesignFonts* g_dFonts = nullptr;   // the open game's typefaces, when they're ready
 static void TickAccent() {
     static ULONGLONG last = GetTickCount64();
     ULONGLONG now = GetTickCount64();
     float dt = std::min(0.1f, (now - last) / 1000.0f); last = now;
     bool settingsOpen = g_settingsVisible || g_openSettings;
-    if (g_accentOverridden && settingsOpen) { memcpy(S.accent, g_userAccent, sizeof(S.accent)); g_accentOverridden = false; g_styleDirty = true; return; }
-    float base[3]; memcpy(base, UserAccent(), sizeof(base));
-    float target[3]; memcpy(target, base, sizeof(target));
-    Game* sg = (!settingsOpen && S.autoAccent && !g_showHome) ? FindGame(g_selectedId) : nullptr;
-    if (sg && sg->hasCoverAccent) memcpy(target, sg->coverAccent, sizeof(target));
-    float d = 0; for (int i = 0; i < 3; i++) d += fabsf(S.accent[i] - target[i]);
-    if (d < 0.004f) {
-        if (g_accentOverridden && fabsf(target[0] - base[0]) + fabsf(target[1] - base[1]) + fabsf(target[2] - base[2]) < 0.004f) {
-            memcpy(S.accent, base, sizeof(S.accent)); g_accentOverridden = false; g_styleDirty = true;
-        }
-        return;
+    float user[6][3]; memcpy(user[0], S.accent, 12); for (int i = 0; i < 5; i++) memcpy(user[i + 1], ColPtr(i), 12);
+    if (!g_palInit) { memcpy(g_pal, user, sizeof(g_pal)); g_palInit = true; }
+    auto setDesign = [](int d) {
+        g_design = d;
+        g_dFonts = GetDesignFonts(d);
+    };
+    Game* sg = (!settingsOpen && !g_showHome) ? FindGame(g_selectedId) : nullptr;
+    bool themed = sg && S.gameThemes && sg->themeMode != 0;
+    int want = 0; bool fromArt = true;
+    if (themed && S.gameThemeShapes) {
+        if (sg->themeMode > 0 && sg->themeMode < kDesignCount) { want = sg->themeMode; fromArt = !kDesigns[want].fixedPal; }
+        else want = AutoDesign(*sg, &fromArt);
     }
-    if (!g_accentOverridden) { memcpy(g_userAccent, S.accent, sizeof(g_userAccent)); g_accentOverridden = true; }
-    float k = std::min(1.0f, dt * 7.0f);
-    for (int i = 0; i < 3; i++) S.accent[i] += (target[i] - S.accent[i]) * k;
-    g_styleDirty = true;
+    setDesign(want);
+    float tgt[6][3]; memcpy(tgt, user, sizeof(tgt));
+    const float (*pal)[3] = nullptr;
+    if (themed) {
+        if (want && kDesigns[want].fixedPal && (!fromArt || !sg->hasThPal)) pal = kDesigns[want].pal;
+        else if (sg->hasThPal) pal = sg->thPal;
+    }
+    if (pal) memcpy(tgt, pal, sizeof(tgt));
+    else if (sg && S.autoAccent && sg->hasCoverAccent) memcpy(tgt[0], sg->coverAccent, 12);
+    if (settingsOpen) memcpy(g_pal, user, sizeof(g_pal));            // Settings: yours, straight away
+    float k = std::min(1.0f, dt * 7.0f), d = 0, du = 0;
+    for (int c = 0; c < 6; c++) for (int i = 0; i < 3; i++) {
+        float diff = tgt[c][i] - g_pal[c][i];
+        if (fabsf(diff) > 0.0007f) g_pal[c][i] += diff * k; else g_pal[c][i] = tgt[c][i];
+        d += fabsf(tgt[c][i] - g_pal[c][i]); du += fabsf(g_pal[c][i] - user[c][i]);
+    }
+    g_palActive = du > 0.004f; g_palMoving = d > 0.004f;
+}
+
+// The game page in the game's own look - its colours, typefaces, buttons and backdrop - while the list on
+// the left and every window around it keep yours. Your colours stay what gets saved.
+static void DrawMain() {
+    if (!g_palActive && !g_design) { DrawMainInner(); return; }
+    float keep[6][3]; memcpy(keep[0], S.accent, 12); for (int i = 0; i < 5; i++) memcpy(keep[i + 1], ColPtr(i), 12);
+    bool keepAO = g_accentOverridden, keepCO = g_colsOverridden;
+    float keepUA[3]; memcpy(keepUA, g_userAccent, 12); float keepUC[5][3]; memcpy(keepUC, g_userCols, sizeof(keepUC));
+    // anything saved meanwhile saves yours
+    memcpy(g_userAccent, UserAccent(), 12); for (int i = 0; i < 5; i++) memcpy(g_userCols[i], UserCol(i), 12);
+    g_accentOverridden = true; g_colsOverridden = true;
+    ImGuiStyle userStyle = ImGui::GetStyle();
+    memcpy(S.accent, g_pal[0], 12); for (int i = 0; i < 5; i++) memcpy(ColPtr(i), g_pal[i + 1], 12);
+    g_buildDesignStyle = true; BuildStyle(); g_buildDesignStyle = false;
+    ImFont* uf[7] = {F_Body, F_Small, F_Bold, F_Title, F_Huge, F_Display, F_Num};
+    bool df = g_design && g_dFonts;
+    ImFont** g_dFont = df ? g_dFonts->f : nullptr;
+    if (df) { F_Body = g_dFont[0]; F_Small = g_dFont[1]; F_Bold = g_dFont[2]; F_Title = g_dFont[3]; F_Huge = g_dFont[4]; F_Display = g_dFont[5]; F_Num = g_dFont[6]; ImGui::PushFont(F_Body); }
+    GImButtonFrameHook = g_design ? DesignButton : nullptr;
+    GImButtonLabelHook = g_design ? DesignButtonLabel : nullptr;
+    {   // the page's own background and effect
+        ImVec2 a = ImGui::GetCursorScreenPos(), av = ImGui::GetContentRegionAvail();
+        ImVec2 b(a.x + (g_mainW > 0 ? g_mainW : av.x), a.y + av.y);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(a, b, ImGui::ColorConvertFloat4ToU32(V4(S.bg, g_bgActive ? 0.80f : 1.0f)));
+        dl->PushClipRect(a, b, true); DesignBackdrop(dl, a, b); dl->PopClipRect();
+    }
+    DrawMainInner();
+    GImButtonFrameHook = nullptr; GImButtonLabelHook = nullptr;
+    if (df) { ImGui::PopFont(); F_Body = uf[0]; F_Small = uf[1]; F_Bold = uf[2]; F_Title = uf[3]; F_Huge = uf[4]; F_Display = uf[5]; F_Num = uf[6]; }
+    memcpy(S.accent, keep[0], 12); for (int i = 0; i < 5; i++) memcpy(ColPtr(i), keep[i + 1], 12);
+    g_accentOverridden = keepAO; g_colsOverridden = keepCO; memcpy(g_userAccent, keepUA, 12); memcpy(g_userCols, keepUC, sizeof(keepUC));
+    ImGui::GetStyle() = userStyle;
 }
 
 static void DrawUI() {
@@ -10182,6 +11072,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(kWndClass, nullptr);
+        if (cmdLine && wcsstr(cmdLine, L"--tray")) return 0;      // started twice at sign-in: the first one is enough
         if (other) {
             DWORD pid = 0; GetWindowThreadProcessId(other, &pid);
             if (pid) AllowSetForegroundWindow(pid);   // let it bring the reminder to the front
@@ -10258,7 +11149,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     AddTrayIcon(hInst);
     RegisterRecHotkey(g_hwnd);
     SetTimer(g_hwnd, 0xBAD, 200, nullptr);        // REC badge + tray while recording
-    if (S.startWithWindows) SetStartWithWindows(true);   // refresh path in case the exe moved
+    if (S.startWithWindows) { SetStartWithWindows(true); if (S.startLnk) SetStartupShortcut(true); }   // refresh path in case the exe moved
+    CheckWindowsStartedUs(fromStartup);
 
     if (!startInTray) {
         ShowWindow(g_hwnd, S.winMax ? SW_SHOWMAXIMIZED : SW_SHOWDEFAULT);
@@ -10276,14 +11168,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
     int lastThemeHash = -1;
 
+    ULONGLONG lastInput = GetTickCount64();
     bool done = false;
     while (!done) {
+        { auto& io1 = ImGui::GetIO(); for (int k = ImGuiKey_GamepadStart; k <= ImGuiKey_GamepadRStickDown; k++) if (io1.KeysData[k - ImGuiKey_NamedKey_BEGIN].Down) { lastInput = GetTickCount64(); break; } }
         bool visible = IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd);
         if (!visible) MsgWaitForMultipleObjects(0, nullptr, FALSE, 500, QS_ALLINPUT);
         else if (GetForegroundWindow() != g_hwnd && [] { std::lock_guard<std::mutex> lk(g_toastMx); return g_toasts.empty(); }()) MsgWaitForMultipleObjects(0, nullptr, FALSE, 120, QS_ALLINPUT);
 
+        else if (S.idleSaver && !g_palMoving && GetTickCount64() - lastInput > 1500 && [] { std::lock_guard<std::mutex> lk(g_toastMx); return g_toasts.empty(); }())
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);      // in front, but nobody's touching it: ~25 pictures a second is plenty
+
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if ((msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) || (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST) ||
+                (msg.message >= WM_NCMOUSEMOVE && msg.message <= WM_NCXBUTTONDBLCLK) || msg.message == WM_SIZE) lastInput = GetTickCount64();
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;

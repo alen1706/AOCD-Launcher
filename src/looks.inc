@@ -249,14 +249,15 @@ static void LookTopBar(float H) {
     struct Nav { const char* label; bool active; int act; };
     bool steam = L == LOOK_STEAM;
     Nav items[] = {
-        {steam ? "LIBRARY" : "LIBRARY", !g_viewArchived, 0},
-        {steam ? "ARCHIVED" : "ARCHIVED", g_viewArchived, 1},
+        {steam ? "LIBRARY" : "LIBRARY", g_view == 0, 0},
+        {steam ? "ARCHIVED" : "ARCHIVED", g_view == 2, 1},
         {steam ? "YOUR WEEK" : "WEEK", false, 2},
         {steam ? "SETTINGS" : "SETTINGS", false, 3},
     };
     ImFont* nf = steam ? F_Title : F_Small;
     float navSize = steam ? nf->FontSize * 0.62f : nf->FontSize;
     for (auto& n : items) {
+        if (n.act == 1 && S.oneList) continue;              // one list: archived is a mark, not a place
         ImVec2 ts = nf->CalcTextSizeA(navSize, FLT_MAX, 0, n.label);
         ImGui::SetCursorScreenPos(ImVec2(x - Sc(8), wp.y));
         ImGui::PushID(n.label);
@@ -267,8 +268,8 @@ static void LookTopBar(float H) {
         dl->AddText(nf, navSize, ImVec2(x, cy - ts.y * 0.5f), col, n.label);
         if (n.active && !steam) dl->AddRectFilled(ImVec2(x, wp.y + ws.y - Sc(3)), ImVec2(x + ts.x, wp.y + ws.y - Sc(1)), U32(V4(S.accent)));
         if (c) {
-            if (n.act == 0) { ShowView(false); g_showHome = true; }
-            else if (n.act == 1) { ShowView(true); g_showHome = true; }
+            if (n.act == 0) { ShowView(0); g_showHome = true; }
+            else if (n.act == 1) { ShowView(2); g_showHome = true; }
             else if (n.act == 2) g_openWeekly = true;
             else g_openSettings = true;
         }
@@ -296,7 +297,7 @@ static void LookTopBar(float H) {
         ImGui::SetCursorScreenPos(ImVec2(right - sw, cy - ImGui::GetFrameHeight() * 0.5f));
         ImGui::SetNextItemWidth(sw);
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
-        ImGui::InputTextWithHint("##topsearch", g_viewArchived ? "Search archived..." : "Search your games...", &g_search);
+        ImGui::InputTextWithHint("##topsearch", g_view == 2 ? "Search archived..." : "Search your games...", &g_search);
         ImGui::PopStyleVar();
     }
     ImGui::EndChild();
@@ -363,7 +364,7 @@ static void SteamHome() {
     };
     // recent games
     std::vector<Game*> recent;
-    if (!g_viewArchived && g_search.empty() && g_shelfFilter.empty() && g_genreFilter.empty()) {
+    if (g_view == 0 && g_search.empty() && g_shelfFilter.empty() && g_genreFilter.empty()) {
         for (auto& g : G) if (!g.archivedAt && (g.lastPlayed || g.running)) recent.push_back(&g);
         std::sort(recent.begin(), recent.end(), [](Game* a, Game* b) { if (a->running != b->running) return a->running; return a->lastPlayed > b->lastPlayed; });
     }
@@ -388,7 +389,7 @@ static void SteamHome() {
     // all games
     {
         std::string extra = Fmt("(%d)", (int)list.size());
-        shelfLabel(g_viewArchived ? "ARCHIVED" : (g_shelfFilter.empty() ? "ALL GAMES" : g_shelfFilter.c_str()), extra.c_str());
+        shelfLabel(g_view == 2 ? "ARCHIVED" : (g_shelfFilter.empty() ? "ALL GAMES" : g_shelfFilter.c_str()), extra.c_str());
         ImGui::PushFont(F_Small);
         static const char* sorts[] = {"Alphabetical", "Last played", "Hours played", "Recently added", "Your rating", "Achievements %"};
         ImGui::TextColored(V4(S.dim), "SORT BY"); ImGui::SameLine();
@@ -511,13 +512,16 @@ static void EpicRail(float W) {
         ImGui::Dummy(ImVec2(w, b));
     }
     ImGui::Dummy(ImVec2(0, Sc(18)));
-    if (RailItem("Library", GLY_GRID, !g_viewArchived && g_shelfFilter.empty(), w)) { ShowView(false); g_shelfFilter.clear(); g_showHome = true; }
-    if (RailItem("Archived", GLY_BOX, g_viewArchived, w)) { ShowView(true); g_showHome = true; }
-    if (!S.shelves.empty()) {
+    if (RailItem("Library", GLY_GRID, g_view == 0 && g_shelfFilter.empty(), w)) { ShowView(0); g_shelfFilter.clear(); g_showHome = true; }
+    if (!S.oneList && RailItem("Archived", GLY_BOX, g_view == 2, w)) { ShowView(2); g_showHome = true; }
+    if (!S.shelves.empty() || S.statusCats) {
         ImGui::Dummy(ImVec2(0, Sc(14)));
         ImGui::PushFont(F_Small); ImGui::TextColored(V4(S.dim), "   COLLECTIONS"); ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, Sc(4)));
-        for (auto& sh : S.shelves) if (RailItem(sh.c_str(), GLY_TAG, g_shelfFilter == sh, w)) { g_shelfFilter = g_shelfFilter == sh ? std::string() : sh; g_showHome = true; }
+        std::vector<std::string> names;
+        if (S.statusCats) for (int k = 0; k < 3; k++) if (StatusShown(k)) names.push_back(kStatusCats[k]);
+        for (auto& sh : S.shelves) if (StatusIndex(sh) < 0) names.push_back(sh);
+        for (auto& sh : names) if (RailItem(sh.c_str(), GLY_TAG, g_shelfFilter == sh, w)) { g_shelfFilter = g_shelfFilter == sh ? std::string() : sh; g_showHome = true; }
     }
     float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y - Sc(18);
     float need = Sc(42) * 2 + Sc(46) + Sc(14);
@@ -579,6 +583,11 @@ static bool EpicCard(Game& g, float w) {
         dl->AddText(F_Small, F_Small->FontSize, ImVec2(b0.x + Sc(8), b0.y + Sc(4)), RGBA8(16, 16, 20), t);
     }
     if (g.favorite) Glyph(dl, GLY_STAR, ImVec2(c1.x - Sc(18), c0.y + Sc(18)), Sc(16), RGBA8(250, 200, 50));
+    {
+        float tx = c0.x + Sc(8), ty = c1.y - Sc(8) - F_Small->FontSize - Sc(6);
+        if (g.beatenAt) tx += DrawBeatenTag(dl, ImVec2(tx, ty), false, true) + Sc(5);
+        if (g.archivedAt && S.oneList) DrawArchivedTag(dl, ImVec2(tx, ty), false, true);
+    }
     ImGui::PushClipRect(ImVec2(p.x, c1.y), ImVec2(p.x + w, c1.y + textH), true);
     dl->AddText(F_Bold, F_Bold->FontSize, ImVec2(p.x, c1.y + Sc(10)), U32(V4(S.text)), g.name.c_str());
     float sy = c1.y + Sc(14) + F_Bold->FontSize;
@@ -597,7 +606,7 @@ static bool EpicCard(Game& g, float w) {
 
 static void EpicHome() {
     auto list = SortedFiltered();
-    std::string title = g_viewArchived ? "Archived" : (g_shelfFilter.empty() ? "Library" : g_shelfFilter);
+    std::string title = g_view == 2 ? "Archived" : (g_shelfFilter.empty() ? "Library" : g_shelfFilter);
     ImGui::PushFont(F_Huge); ImGui::TextUnformatted(title.c_str()); ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, Sc(6)));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Sc(8));
@@ -609,7 +618,7 @@ static void EpicHome() {
     if (ImGui::Combo("##esort", &S.sortMode, sorts, IM_ARRAYSIZE(sorts))) SaveSettings();
     ImGui::SameLine(0, Sc(18));
     {
-        std::map<std::string, int> cnt; for (auto& g : G) if ((g.archivedAt != 0) == g_viewArchived) for (auto& ge : g.genres) cnt[ge]++;
+        std::map<std::string, int> cnt; for (auto& g : G) if (InView(g)) for (auto& ge : g.genres) cnt[ge]++;
         ImGui::SetNextItemWidth(Sc(170));
         if (ImGui::BeginCombo("##egenre", g_genreFilter.empty() ? "All genres" : g_genreFilter.c_str())) {
             if (ImGui::Selectable("All genres", g_genreFilter.empty())) g_genreFilter.clear();
@@ -649,7 +658,7 @@ static void EpicPageHeader(Game& g) {
     float avail = ImGui::GetContentRegionAvail().x;
     ImGui::PushFont(F_Small);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0)); ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
-    if (ImGui::Button(g_viewArchived ? "<  Archived" : "<  Library")) g_showHome = true;
+    if (ImGui::Button(g_view == 2 ? "<  Archived" : "<  Library")) g_showHome = true;
     ImGui::PopStyleColor(2); ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, Sc(4)));
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -712,7 +721,7 @@ static void EpicPageHeader(Game& g) {
 static int g_conSel = 0; static float g_conScroll = 0; static std::string g_conPrevId; static float g_conFade = 1;
 static std::vector<Game*> ConsoleList() {
     std::vector<Game*> v;
-    for (auto& g : G) if ((g.archivedAt != 0) == g_viewArchived && MatchQuery(g, g_search)) v.push_back(&g);
+    for (auto& g : G) if (InView(g) && MatchQuery(g, g_search)) v.push_back(&g);
     std::stable_sort(v.begin(), v.end(), [](Game* a, Game* b) {
         if (a->running != b->running) return a->running;
         int64_t x = a->lastPlayed ? a->lastPlayed : a->added, y = b->lastPlayed ? b->lastPlayed : b->added;
@@ -729,7 +738,7 @@ static void ConsoleScreen() {
     ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
     auto list = ConsoleList();
     if (list.empty()) {
-        dl->AddText(F_Huge, F_Huge->FontSize, ImVec2(wp.x + Sc(80), wp.y + ws.y * 0.4f), U32(V4(S.text)), g_viewArchived ? "Nothing archived" : "Add your first game");
+        dl->AddText(F_Huge, F_Huge->FontSize, ImVec2(wp.x + Sc(80), wp.y + ws.y * 0.4f), U32(V4(S.text)), g_view == 2 ? "Nothing archived" : "Add your first game");
         ImGui::SetCursorScreenPos(ImVec2(wp.x + Sc(80), wp.y + ws.y * 0.4f + F_Huge->FontSize + Sc(20)));
         if (ImGui::Button("+  Add a game")) ImGui::OpenPopup("##addmenu_con");
         AddGameMenu("##addmenu_con");
@@ -772,7 +781,7 @@ static void ConsoleScreen() {
     dl->AddRectFilledMultiColor(wp, ImVec2(e.x, wp.y + Sc(140)), U32(V4(S.bg, 0.75f)), U32(V4(S.bg, 0.75f)), U32(V4(S.bg, 0)), U32(V4(S.bg, 0)));
     // top bar: name, clock, buttons
     float m = Sc(56);
-    dl->AddText(F_Bold, F_Bold->FontSize, ImVec2(wp.x + m, wp.y + Sc(26)), U32(V4(S.text, 0.9f)), g_viewArchived ? "ANTI OCD  -  Archived" : "ANTI OCD");
+    dl->AddText(F_Bold, F_Bold->FontSize, ImVec2(wp.x + m, wp.y + Sc(26)), U32(V4(S.text, 0.9f)), g_view == 2 ? "ANTI OCD  -  Archived" : "ANTI OCD");
     float rx = e.x - m;
     if (S.consoleClock) {
         time_t now = time(nullptr); struct tm lt; localtime_s(&lt, &now);
@@ -788,7 +797,7 @@ static void ConsoleScreen() {
     ImGui::SetCursorScreenPos(ImVec2(rx - d * 2 - Sc(10), wp.y + Sc(18)));
     if (RoundIconButton("##cweek", GLY_WEEK, d, ib, V4(S.text), "Your week")) g_openWeekly = true;
     ImGui::SetCursorScreenPos(ImVec2(rx - d * 3 - Sc(20), wp.y + Sc(18)));
-    if (RoundIconButton("##carch", GLY_BOX, d, g_viewArchived ? V4(S.accent, 0.6f) : ib, V4(S.text), g_viewArchived ? "Back to your library" : "Archived games")) { ShowView(!g_viewArchived); g_conSel = 0; }
+    if (!S.oneList && RoundIconButton("##carch", GLY_BOX, d, g_view == 2 ? V4(S.accent, 0.6f) : ib, V4(S.text), g_view == 2 ? "Back to your library" : "Archived games")) { ShowView(g_view == 2 ? 0 : 2); g_conSel = 0; }
     ImGui::SetCursorScreenPos(ImVec2(rx - d * 4 - Sc(30), wp.y + Sc(18)));
     if (RoundIconButton("##cadd", GLY_PLUS, d, ib, V4(S.text), "Add a game")) ImGui::OpenPopup("##addmenu_con");
     AddGameMenu("##addmenu_con");
@@ -909,7 +918,7 @@ static void LedgerHome() {
     auto list = SortedFiltered();
     int64_t total = 0; int sess = 0, ach = 0, achT = 0;
     for (auto* g : list) { total += g->totalSeconds; sess += (int)g->sessions.size(); ach += g->achUnlocked; achT += g->achTotal; }
-    ImGui::PushFont(F_Huge); ImGui::TextUnformatted(g_viewArchived ? "ARCHIVED" : "LEDGER"); ImGui::PopFont();
+    ImGui::PushFont(F_Huge); ImGui::TextUnformatted(g_view == 2 ? "ARCHIVED" : "LEDGER"); ImGui::PopFont();
     ImGui::SameLine(0, Sc(18));
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + F_Huge->FontSize - F_Body->FontSize - Sc(6));
     ImGui::TextColored(V4(S.dim), "%d games   %s played   %d sessions%s", (int)list.size(), FmtDuration(total).c_str(), sess,
@@ -970,6 +979,11 @@ static void LedgerHome() {
             ImVec2 c = ImGui::GetItemRectMin();
             if (g.favorite) Glyph(dl, GLY_STAR, ImVec2(c.x + Sc(10), c.y + rowH * 0.5f), Sc(12), RGBA8(250, 200, 50));
             else if (g.running) dl->AddCircleFilled(ImVec2(c.x + Sc(10), c.y + rowH * 0.5f), Sc(4), U32(GreenCol()));
+            {
+                float rx = ImGui::GetItemRectMax().x - Sc(8), ty = c.y + (rowH - F_Small->FontSize * 0.92f - Sc(3)) * 0.5f;
+                if (g.archivedAt && S.oneList) { rx -= DrawArchivedTag(nullptr, ImVec2(0, 0), true); DrawArchivedTag(dl, ImVec2(rx, ty), true); rx -= Sc(5); }
+                if (g.beatenAt) { rx -= DrawBeatenTag(nullptr, ImVec2(0, 0), true); DrawBeatenTag(dl, ImVec2(rx, ty), true); }
+            }
             auto cell = [&](int col, const std::string& t, ImVec4 tc) {
                 ImGui::TableSetColumnIndex(col);
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (rowH - ImGui::GetTextLineHeight()) * 0.5f);
